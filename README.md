@@ -35,6 +35,46 @@ This tool turns those raw transcripts into something you can actually recall:
 The timeline and the recall skill use the **`claude` CLI** (`claude -p`) for summaries,
 so summarization runs on your own Claude account.
 
+## Design: two layers of memory
+
+Memory is kept in two layers, for two kinds of questions.
+
+- **Timeline: what led to what.** One file per day, in 15-minute buckets, covering
+  every project in time order, with your own prompts under each bucket. Because
+  everything sits on one time axis, a model can follow cause and effect: what you
+  saw, what you asked next, and which piece of work that started, even when the
+  cause was in another project or an earlier session.
+- **Project: what was actually done.** Claude Code's own transcripts
+  (`~/.claude/projects/**/*.jsonl`), with every message, command, error, and code
+  change. This is where the details live.
+
+Threads (`work-timeline/threads/`) are an index over the two: one file per topic,
+one line per session (title, last prompt, session id), so you can jump from a topic
+to its sessions. They don't record why the work was started.
+
+We checked this on 30 "why did I start X?" questions taken from the author's own
+sessions (answered by Sonnet, graded blind by Opus, 3 runs each), removing one
+layer at a time:
+
+| Records available | Correct |
+|---|---|
+| Threads only | 3% |
+| Timeline + threads | 58% |
+| Threads + transcripts | 61% |
+| All three | 53% |
+
+The cause is found in the timeline or in the transcripts, almost never in the
+threads alone. The timeline answers about as well as the transcripts with about 30%
+fewer input tokens, and having both did not add accuracy (the gap is within
+run-to-run noise).
+
+**Keep your transcripts.** Claude Code deletes transcripts older than
+[`cleanupPeriodDays`](https://code.claude.com/docs/en/claude-directory#cleaned-up-automatically)
+(default 30 days). The timeline and threads stay, but `recall --raw` and the full
+conversations behind them only reach back that far, and deleted transcripts can't be
+recovered. To keep them, raise it in `~/.claude/settings.json`, e.g.
+`"cleanupPeriodDays": 3650`.
+
 ## Requirements
 
 - **macOS or Linux** — daily-summary jobs run via `launchd` (macOS) or `cron` (Linux).
