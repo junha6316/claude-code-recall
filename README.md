@@ -192,9 +192,12 @@ It is opt-in. Set `CCRECALL_TYPESAFE_API_KEY` where hooks can see it, e.g. in
 A generic `TYPESAFE_API_KEY` is ignored on purpose, so sending recall data out is
 always an explicit choice. Jev charges for input tokens only, $0.042 per 1M
 ([TypeSafe's models page](https://docs.typesafe.ai/models)); a request is at most
-64k tokens, so each check costs well under a cent. It fails open: on any error, a
-4-second timeout, or if Jev marks nothing relevant, the gate falls back to rank
-order and notes it in the footer. Read *Privacy & secrets* before enabling it.
+64k tokens, so each check costs well under a cent. If Jev marks nothing
+relevant, the prompt was most likely not about past work, so the gate injects a
+single line (recall found nothing relevant, plus the command to search by hand)
+instead of a reading list. It fails open: on any error or a 4-second timeout,
+the gate falls back to rank order and notes it in the footer. Read *Privacy &
+secrets* before enabling it.
 
 ### Gate log
 

@@ -374,8 +374,14 @@ def shape(recall_out, prompt, kws, stats=None):
                     JEV_KEEP, MAX_THREADS + MAX_TIMELINE)
                 stats["jev"] = "picked"
             else:
-                note = "(Jev marked no result relevant; used rank order.)"
+                # Jev read every hit and kept none: most likely a false trigger,
+                # so a reading list (or an ambiguity question) only spends context.
                 stats["jev"] = "none relevant"
+                stats["listed"], stats["total"] = 0, len(blocks)
+                return ("[recall enforcement hook] Auto-run recall found no past "
+                        "work relevant to this prompt (Jev judged none of %d hits "
+                        "relevant). If it does ask about past work, search with: %s"
+                        % (len(blocks), rerun))
         elif err:
             note = "(Jev relevance check failed: %s; used rank order.)" % err
             stats["jev"] = "failed: " + err

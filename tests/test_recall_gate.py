@@ -474,13 +474,25 @@ class JevTest(unittest.TestCase):
             self.assertTrue(listed(ctx, lines) if n in (0, 1, 2, 3, 6) else absent(ctx, lines),
                             lines)
 
-    def test_zero_relevant_falls_back_to_rank(self):
+    def test_zero_relevant_lists_nothing(self):
         jev = self.use(scored({}))
         out = medium()
         ctx = gate.shape(out, PROMPT, KWS)
         self.assertEqual(len(jev.requests), 1)
-        self.assert_rank_order(ctx, out)
-        self.assertIn("(Jev marked no result relevant; used rank order.)", ctx)
+        for _, lines in blocks_of(out):
+            self.assertTrue(absent(ctx, lines), lines)
+        self.assertIn("Jev judged none of 12 hits relevant", ctx)
+        self.assertIn(gate.RECALL, ctx)  # the command to search by hand
+        self.assertNotIn("reading list", ctx)
+
+    def test_zero_relevant_drops_the_ambiguity_question(self):
+        self.use(scored({}))
+        out = recall_output(6, 6, tied=True)
+        ctx = gate.shape(out, PROMPT, KWS)
+        self.assertNotIn("AskUserQuestion", ctx)
+        self.assertNotIn(gate.AMBIGUOUS_MARKER, ctx)
+        for _, lines in blocks_of(out):
+            self.assertTrue(absent(ctx, lines), lines)
 
     def test_http_500_falls_back_to_rank(self):
         self.use(lambda body: (500, b'{"error": "boom"}'))
@@ -594,6 +606,7 @@ class LogTest(unittest.TestCase):
         self.run_gate(medium())  # no key: no request
         none, failed, off = self.entries()
         self.assertEqual(none["jev"], "none relevant")
+        self.assertEqual((none["listed"], none["total"]), (0, 12))
         self.assertEqual(failed["jev"], "failed: HTTP 500")
         self.assertEqual(off["jev"], "off")
         self.assertIsInstance(none["jev_ms"], int)
