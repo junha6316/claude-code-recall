@@ -11,6 +11,7 @@ while awake and R2 is the recovery point across sleeps:
   - after each ingest append              → push that transcript file
   - after each build                      → push changed outputs (timeline md,
                                             threads, registry, cursors, budgets)
+  - DELETE /v1/outputs/<path>             → delete that object
 
 Push is whole-file (objects are MB-scale). Pull trusts R2 blindly on cold
 start; while warm, local wins — R2 is never read back over live local state.
@@ -139,7 +140,8 @@ class R2Sync:
                         continue
                     full = os.path.join(dirpath, name)
                     yield os.path.relpath(full, ctx.data_root)
-        for name in ("state.json", "llm_budget.json", "ingest_budget.json"):
+        for name in ("state.json", "daily_state.json", "llm_budget.json",
+                     "ingest_budget.json"):
             if os.path.exists(os.path.join(ctx.data_root, name)):
                 yield name
 
@@ -158,28 +160,36 @@ class R2Sync:
         a pull that dies partway (network drop, disk full) leaves the tenant
         cold: the next request re-runs the full restore instead of serving a
         half-populated tree. Downloads are whole-file overwrites, so retrying is
-        idempotent."""
+        idempotent.
+
+        Each restored file's mtime is set to its object's LastModified (when it
+        was last pushed). Left at download time, every file would look modified
+        just now to the mtime filters in the timeline scan and recall_raw, which
+        would then read the whole corpus."""
         paginator = self._s3.get_paginator("list_objects_v2")
         prefix = "tenants/%s/" % tenant_id
-        keys = [obj["Key"]
+        objs = [(obj["Key"], obj["LastModified"])
                 for page in paginator.paginate(Bucket=self.cfg.bucket, Prefix=prefix)
                 for obj in page.get("Contents", [])]
 
-        def fetch(key):
+        def fetch(obj):
+            key, modified = obj
             local = os.path.join(ctx.data_root, self._rel(tenant_id, key))
             os.makedirs(os.path.dirname(local), exist_ok=True)
             self._s3.download_file(self.cfg.bucket, key, local)
+            ts = modified.timestamp()
+            os.utime(local, (ts, ts))
 
         # Concurrent downloads: boto3 clients are thread-safe, writes land in
         # distinct files. Any failure propagates and the warm-marker is not
         # written, preserving the all-or-cold contract below.
         with ThreadPoolExecutor(max_workers=PULL_WORKERS) as pool:
-            for _ in pool.map(fetch, keys):
+            for _ in pool.map(fetch, objs):
                 pass
         os.makedirs(ctx.data_root, exist_ok=True)   # empty tenant (0 objects)
         with open(self._warm_marker(ctx), "w", encoding="utf-8") as f:
             f.write("")
-        return len(keys)
+        return len(objs)
 
     def is_cold(self, ctx: TenantContext) -> bool:
         """Cold = this disk has not yet completed an R2 restore for the tenant.
@@ -191,6 +201,11 @@ class R2Sync:
         return not os.path.exists(self._warm_marker(ctx))
 
     # ---- delete ----
+
+    def delete_file(self, tenant_id: str, relpath: str):
+        """Delete one object (DELETE /v1/outputs). A missing key is not an
+        error in S3/R2, so a retried delete is safe."""
+        self._s3.delete_object(Bucket=self.cfg.bucket, Key=self._key(tenant_id, relpath))
 
     def delete_tenant(self, tenant_id: str) -> int:
         """Erase every object under the tenant prefix (self-serve deletion)."""

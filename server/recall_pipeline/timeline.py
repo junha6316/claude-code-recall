@@ -118,8 +118,15 @@ def is_real_prompt(text):
     return True
 
 
+# The uploading machine's home directory — the server can't compare against
+# the client's $HOME like the local script does, so match the usual shapes.
+HOME_CWD_RE = re.compile(r"/(?:Users/[^/]+|home/[^/]+|root)")
+
+
 def project_label(cwd, fallback_dirname):
     if cwd:
+        if HOME_CWD_RE.fullmatch(cwd.rstrip("/")):
+            return "~ (home)"
         base = os.path.basename(cwd.rstrip("/"))
         if base:
             return base
@@ -494,6 +501,9 @@ def process_range(ctx: TenantContext, start_bucket, end_bucket,
     Fixed failure semantics: if the LLM summary for a bucket fails, the cursor
     is saved at the last SUCCESSFUL bucket and the error propagates — the
     worker retries and resumes exactly at the failed window."""
+    if not no_llm:
+        # Without credentials, empty buckets would still move the cursor.
+        llm.require_backend()
     bucket = timedelta(minutes=ctx.bucket_minutes)
     stamp = datetime.now(ctx.tz).strftime("%Y-%m-%d %H:%M:%S")
     if start_bucket >= end_bucket:

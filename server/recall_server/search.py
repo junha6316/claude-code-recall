@@ -395,11 +395,38 @@ def ambiguous_candidates(hits, margin=AMBIGUITY_MARGIN):
     return tied[:MAX_CANDIDATES] if len(tied) >= 2 else []
 
 
-def render_results(terms, thread_hits, timeline_hits):
+def thread_block(c, terms):
+    """One thread hit as rendered lines (also the passage Jev scores)."""
+    via = ("  ← merged from: %s" % ", ".join(c["via"])) if c["via"] else ""
+    out = ["● %s   (%d/%d terms matched, %d occurrences, latest %s)%s"
+           % (c["name"], c["distinct"], len(terms), c["total"], c["last_date"] or "-", via)]
+    if c.get("current_state"):
+        out.append("  [current state]")
+        for ln in c["current_state"].splitlines():
+            if ln.strip():
+                out.append("    %s" % ln.strip())
+    for ln in c["lines"]:
+        out.append("    %s" % ln)
+    return out
+
+
+def timeline_block(h, terms):
+    """One timeline hit as rendered lines (also the passage Jev scores)."""
+    out = ["● [%s] %s   (%d/%d terms matched, %d occurrences)"
+           % (h["date"], h["heading"], h["distinct"], len(terms), h["total"])]
+    for ln in h["lines"]:
+        out.append("    %s" % ln)
+    return out
+
+
+def render_results(terms, thread_hits, timeline_hits, tied=None):
+    """tied: the threads to name in the ambiguity note. None judges them from
+    thread_hits, which must then be in keyword-rank order."""
     out = []
     if thread_hits:
         out.append("=== Work threads (%d hits, query: %s) ===\n" % (len(thread_hits), " ".join(terms)))
-        tied = ambiguous_candidates(thread_hits)
+        if tied is None:
+            tied = ambiguous_candidates(thread_hits)
         if tied:
             out.append(
                 "%s The top %d threads score within %d%% of each other — ranking is "
@@ -410,24 +437,12 @@ def render_results(terms, thread_hits, timeline_hits):
                 out.append("  %d. %s   (latest %s)" % (i, c["name"], c["last_date"] or "-"))
             out.append("")
         for c in thread_hits:
-            via = ("  ← merged from: %s" % ", ".join(c["via"])) if c["via"] else ""
-            out.append("● %s   (%d/%d terms matched, %d occurrences, latest %s)%s"
-                       % (c["name"], c["distinct"], len(terms), c["total"], c["last_date"] or "-", via))
-            if c.get("current_state"):
-                out.append("  [current state]")
-                for ln in c["current_state"].splitlines():
-                    if ln.strip():
-                        out.append("    %s" % ln.strip())
-            for ln in c["lines"]:
-                out.append("    %s" % ln)
+            out += thread_block(c, terms)
             out.append("")
     if timeline_hits:
         out.append("=== Timeline search results (%d hits, query: %s) ===\n" % (len(timeline_hits), " ".join(terms)))
         for h in timeline_hits:
-            out.append("● [%s] %s   (%d/%d terms matched, %d occurrences)"
-                       % (h["date"], h["heading"], h["distinct"], len(terms), h["total"]))
-            for ln in h["lines"]:
-                out.append("    %s" % ln)
+            out += timeline_block(h, terms)
             out.append("")
     if not thread_hits and not timeline_hits:
         out.append("No matches in the timeline. Try recall_raw for raw conversations, or change your keywords.")

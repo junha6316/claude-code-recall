@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import re
 import json
+import hashlib
 from datetime import datetime
 
 from recall_pipeline.context import TenantContext
@@ -139,3 +140,26 @@ def write_output(ctx: TenantContext, relpath: str, data: bytes) -> int:
         f.write(data)
     os.replace(tmp, path)
     return len(data)
+
+
+def list_outputs(ctx: TenantContext) -> list:
+    """[{path, size, sha256}] for the built files under work-timeline/ — what
+    a client pulls. Only paths output_target accepts are listed, so each one
+    can be fetched or deleted by the same path; *.tmp writes in progress are
+    skipped."""
+    out = []
+    for dirpath, _dirs, names in os.walk(ctx.output_dir):
+        for name in names:
+            if name.endswith(".tmp"):
+                continue
+            full = os.path.join(dirpath, name)
+            relpath = os.path.relpath(full, ctx.data_root).replace(os.sep, "/")
+            try:
+                output_target(ctx, relpath)
+                with open(full, "rb") as f:
+                    data = f.read()
+            except (BadSegment, OSError):
+                continue
+            out.append({"path": relpath, "size": len(data),
+                        "sha256": hashlib.sha256(data).hexdigest()})
+    return sorted(out, key=lambda e: e["path"])

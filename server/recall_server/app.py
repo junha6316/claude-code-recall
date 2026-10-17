@@ -21,7 +21,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-from . import build, search, storage, ui
+from . import build, jev, search, storage, ui
 from .config import ServerConfig, Tenant
 from .r2 import R2Config, R2Sync
 from .tenants import TenantStore
@@ -128,18 +128,20 @@ def _require_mcp_tenant() -> Tenant:
 
 
 @mcp.tool()
-def recall_search(query: str, limit: int = 15) -> str:
+async def recall_search(query: str, limit: int = 15) -> str:
     """Search the curated work timeline and work threads (when/which project/what
     was done + each thread's current state). Start here for any recall question."""
     tenant = _require_mcp_tenant()
     terms = search.terms_of(query)
     if not terms:
         return "Search query is empty."
-    return search.render_results(
-        terms,
-        search.search_threads(tenant.ctx, terms, limit),
-        search.search_timeline(tenant.ctx, terms, limit),
-    )
+    thread_hits = search.search_threads(tenant.ctx, terms, limit)
+    timeline_hits = search.search_timeline(tenant.ctx, terms, limit)
+    if jev.enabled() and (thread_hits or timeline_hits):
+        # Blocking HTTPS call: off the event loop so ingest and /v1/busy keep answering.
+        return await asyncio.to_thread(jev.render_relevant, query, terms,
+                                       thread_hits, timeline_hits)
+    return search.render_results(terms, thread_hits, timeline_hits)
 
 
 @mcp.tool()
@@ -218,6 +220,62 @@ async def ingest(project: str, session_file: str, request: Request,
         await asyncio.to_thread(r2.push_file, tenant.tenant_id, tenant.ctx, relpath)
     scheduler.schedule(tenant.tenant_id, tenant.ctx)
     return {"size": new_size}
+
+
+@app.get("/v1/busy")
+def busy():
+    """Whether a build is running. Unauthenticated (it holds no tenant data):
+    the fronting Worker asks before letting the container sleep."""
+    return {"busy": scheduler.busy}
+
+
+@app.get("/v1/outputs")
+def list_outputs(tenant: Tenant = Depends(get_tenant)):
+    """Path, size and sha256 of every built work-timeline file, for clients
+    that pull the server's outputs. 409 while a build may be rewriting them."""
+    if scheduler.busy:
+        raise HTTPException(status_code=409, detail="build in progress")
+    files = storage.list_outputs(tenant.ctx)
+    # A build that started while the files were hashed may have listed a
+    # half-written file, and a client could then fetch it in the same state.
+    if scheduler.busy:
+        raise HTTPException(status_code=409, detail="build in progress")
+    return {"files": files}
+
+
+@app.get("/v1/outputs/{relpath:path}")
+def get_output(relpath: str, tenant: Tenant = Depends(get_tenant)):
+    try:
+        path = storage.output_target(tenant.ctx, relpath)
+    except storage.BadSegment as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="no such output file")
+    with open(path, "rb") as f:
+        return Response(content=f.read(), media_type="application/octet-stream")
+
+
+@app.delete("/v1/outputs/{relpath:path}")
+async def delete_output(relpath: str, tenant: Tenant = Depends(get_tenant)):
+    """Remove one built-output file here and in R2 (client-side prune of
+    files the client no longer has)."""
+    try:
+        path = storage.output_target(tenant.ctx, relpath)
+    except storage.BadSegment as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    # Under the build lock: a build's post-build R2 push could otherwise upload
+    # this file again after its key is gone, and the next cold start would
+    # restore it.
+    async with scheduler.build_lock:
+        if not os.path.isfile(path):
+            raise HTTPException(status_code=404, detail="no such output file")
+        if r2 is not None:
+            # R2 first: if it fails the local file stays, and the client's retry
+            # runs the whole delete again instead of 404ing past a live R2 copy
+            # that the next cold start would restore.
+            await asyncio.to_thread(r2.delete_file, tenant.tenant_id, relpath)
+        os.remove(path)
+    return {"deleted": relpath}
 
 
 @app.put("/v1/outputs/{relpath:path}")

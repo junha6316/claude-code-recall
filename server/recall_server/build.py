@@ -9,8 +9,9 @@ where the last build stopped.
 
 Phase 1 concurrency model: one asyncio event loop, one build at a time
 (global lock). rollup/threads/consolidate are day-granular, so recall answers
-for *today* come from the timeline tier; the daily tiers catch up on the first
-build after midnight (documented in the plan).
+for *today* come from the timeline tier; the daily tiers run on the first
+build of each tenant-local day and are stamped done in daily_state.json only
+when all three finish without an LLM error (a failed day retries next build).
 """
 from __future__ import annotations
 
@@ -54,6 +55,26 @@ class LLMBudget:
         os.replace(tmp, self.path)
 
 
+DAILY_STATE = "daily_state.json"   # {"last_daily": "YYYY-MM-DD"} in tenant tz
+
+
+def last_daily(ctx: TenantContext) -> str | None:
+    try:
+        with open(os.path.join(ctx.data_root, DAILY_STATE), "r", encoding="utf-8") as f:
+            return json.load(f).get("last_daily")
+    except Exception:
+        return None
+
+
+def _mark_daily(ctx: TenantContext, day: str):
+    os.makedirs(ctx.data_root, exist_ok=True)
+    path = os.path.join(ctx.data_root, DAILY_STATE)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"last_daily": day}, f)
+    os.replace(tmp, path)
+
+
 def run_build(ctx: TenantContext, daily_cap: int) -> dict:
     """One full build pass (blocking — call via asyncio.to_thread)."""
     budget = LLMBudget(ctx, daily_cap)
@@ -70,6 +91,14 @@ def run_build(ctx: TenantContext, daily_cap: int) -> dict:
             status["timeline"] = "failed: %s" % e
             status["rollup"] = status["threads"] = status["consolidate"] = "skipped"
             return status
+        # Day-granular stages: once per tenant-local day. Every ingest triggers
+        # a build, and re-running them after they all succeeded only spends LLM
+        # calls (consolidation re-clusters on every run).
+        today = datetime.now(ctx.tz).strftime("%Y-%m-%d")
+        if last_daily(ctx) == today:
+            status["rollup"] = status["threads"] = status["consolidate"] = "skipped: done today"
+            return status
+        failed = False
         for name, fn in (("rollup", lambda: rollup.rollup_day(ctx)),
                          ("threads", lambda: threads.run_threads(ctx)),
                          ("consolidate", lambda: consolidate.run_consolidate(ctx))):
@@ -77,6 +106,9 @@ def run_build(ctx: TenantContext, daily_cap: int) -> dict:
                 fn()
             except llm.LLMError as e:
                 status[name] = "failed: %s" % e
+                failed = True
+        if not failed:
+            _mark_daily(ctx, today)
         return status
     finally:
         llm.before_call = None
@@ -90,11 +122,26 @@ class BuildScheduler:
         self.cfg = cfg
         self._timers: dict[str, asyncio.Task] = {}
         self._build_lock = asyncio.Lock()
+        # Builds running or waiting on the lock. GET /v1/busy reports it so the
+        # fronting Worker keeps the container awake mid-build, and GET
+        # /v1/outputs refuses (409) to list files a build may be rewriting.
+        self._active = 0
         self.last_status: dict[str, dict] = {}
         # Optional async hook run after each build, inside the build lock —
         # the app installs the R2 output push here so persisted state is
         # consistent with what the build just wrote.
         self.after_build = None
+
+    @property
+    def busy(self) -> bool:
+        return self._active > 0
+
+    @property
+    def build_lock(self) -> asyncio.Lock:
+        """Held by each build through its after_build push. A request whose
+        write must not interleave with a build (DELETE /v1/outputs) takes it
+        too. Not reentrant: never take it from inside a build."""
+        return self._build_lock
 
     def schedule(self, tenant_id: str, ctx: TenantContext):
         prev = self._timers.get(tenant_id)
@@ -120,10 +167,14 @@ class BuildScheduler:
         await self.build_now(tenant_id, ctx)
 
     async def build_now(self, tenant_id: str, ctx: TenantContext) -> dict:
-        async with self._build_lock:
-            status = await asyncio.to_thread(run_build, ctx, self.cfg.llm_daily_call_cap)
-            if self.after_build is not None:
-                await self.after_build(tenant_id, ctx)
+        self._active += 1
+        try:
+            async with self._build_lock:
+                status = await asyncio.to_thread(run_build, ctx, self.cfg.llm_daily_call_cap)
+                if self.after_build is not None:
+                    await self.after_build(tenant_id, ctx)
+        finally:
+            self._active -= 1
         status["at"] = datetime.now(ctx.tz).isoformat(timespec="seconds")
         self.last_status[tenant_id] = status
         print("[build] %s: %s" % (tenant_id, status))
