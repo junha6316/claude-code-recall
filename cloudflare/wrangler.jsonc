@@ -1,16 +1,17 @@
 // Cloudflare deployment: Worker (router) + Container (recall server).
-// UNTESTED SCAFFOLD — requires a Cloudflare account with Workers Paid;
-// verify bindings against `wrangler deploy` before first use.
+// Requires a Cloudflare account with Workers Paid. Setup, secrets and the
+// MCP registration are in DEPLOY.md.
 //
-// TODO before first deploy (account-specific, intentionally not filled in):
-//  1. Container env: RECALL_R2_BUCKET/ENDPOINT/ACCESS_KEY/SECRET_KEY and
-//     ANTHROPIC_API_KEY must reach the container (envVars/secrets on the
-//     container config, or the Container class's envVars in index.js).
-//     Without them the app boots in Phase-1 local mode → no persistence.
-//  2. tenants.db is on the ephemeral disk — production needs the D1 hookup
-//     (Worker-side token lookup) before multi-instance/public use.
-//  3. Check `image` build context: server/Dockerfile COPYs relative to
-//     server/, so the build context must be ../server.
+// Current state:
+//  1. Container env: Worker secrets reach the container through
+//     RecallContainer.envVars in src/index.js (R2 credentials, LLM
+//     credential, optional Jev key, RECALL_SEED_TENANT). Without the R2
+//     secrets the app boots in Phase-1 local mode → no persistence.
+//  2. tenants.db is on the ephemeral disk and reseeded from
+//     RECALL_SEED_TENANT on every cold start. Multi-tenant/public use still
+//     needs the D1 hookup (Worker-side token lookup).
+//  3. `image` build context defaults to the Dockerfile's directory
+//     (server/), which is what its relative COPYs expect.
 {
   "name": "recall-server",
   "main": "src/index.js",

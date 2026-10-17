@@ -1,5 +1,4 @@
 // Worker router: fronts the recall container.
-// UNTESTED SCAFFOLD — see wrangler.jsonc.
 //
 // Concurrency design: ONE container instance per tenant. The Durable Object
 // id is derived from the bearer token's tenant, so every request for a tenant
@@ -11,6 +10,7 @@
 // acceptable while tenants have exactly one token; replace with a D1
 // token→tenant lookup when multi-token support lands.
 import { Container, getContainer } from "@cloudflare/containers";
+import { keepAwakeOrStop } from "./keepalive.mjs";
 // Single source with the Python app (recall_server/ui.py reads the same file).
 // Served from the Worker because an unauthenticated request has no tenant key
 // to route a container by — and booting billable containers for anonymous
@@ -24,17 +24,37 @@ export class RecallContainer extends Container {
   // Worker secrets (wrangler secret put ...) forwarded into the container.
   // RECALL_SEED_TENANT rides along because the container's tenants.db is
   // rebuilt on every cold start (see recall_server/app.py seed bridge).
-  envVars = {
+  // Unset secrets are dropped, not forwarded as undefined: the server treats
+  // any non-empty value as configured (Jev on, CLI or SDK backend picked).
+  envVars = definedOnly({
     RECALL_R2_BUCKET: this.env.RECALL_R2_BUCKET,
     RECALL_R2_ENDPOINT: this.env.RECALL_R2_ENDPOINT,
     RECALL_R2_ACCESS_KEY: this.env.RECALL_R2_ACCESS_KEY,
     RECALL_R2_SECRET_KEY: this.env.RECALL_R2_SECRET_KEY,
     ANTHROPIC_API_KEY: this.env.ANTHROPIC_API_KEY,
-    // Optional: point the SDK at a proxy (tunnel-Meridian mode) instead of
-    // api.anthropic.com — subscription LLM without an API key.
-    ANTHROPIC_BASE_URL: this.env.ANTHROPIC_BASE_URL,
+    // Subscription LLM: `claude setup-token` output. When set, the server
+    // summarizes with `claude -p` instead of the SDK + ANTHROPIC_API_KEY.
+    CLAUDE_CODE_OAUTH_TOKEN: this.env.CLAUDE_CODE_OAUTH_TOKEN,
+    // Optional: Jev relevance filter for the MCP recall_search tool.
+    CCRECALL_TYPESAFE_API_KEY: this.env.CCRECALL_TYPESAFE_API_KEY,
     RECALL_SEED_TENANT: this.env.RECALL_SEED_TENANT,
-  };
+  });
+
+  // Builds run in the background after the last upload returns, so the idle
+  // window can end mid-build. Keep the container awake while /v1/busy says
+  // so; a failed or slow probe falls back to the library's stop.
+  async onActivityExpired() {
+    await keepAwakeOrStop({
+      fetchBusy: (signal) => this.containerFetch("http://container/v1/busy", { signal }),
+      renew: () => this.renewActivityTimeout(),
+      stop: () => super.onActivityExpired(),
+    });
+  }
+}
+
+function definedOnly(vars) {
+  return Object.fromEntries(
+    Object.entries(vars).filter(([, v]) => v !== undefined && v !== null && v !== ""));
 }
 
 async function tenantKey(request) {
