@@ -251,6 +251,58 @@ also records Jev's outcome (`picked`, `none relevant`, `failed: <reason>`, or
 `off` with no key), plus its run time when a request was sent. A crash in the
 gate gets a line of its own.
 
+## Remote mode
+
+With your own recall server (see [DEPLOY.md](./DEPLOY.md)), the server builds
+the timeline and threads and keeps your transcripts after Claude Code deletes
+them locally. This machine only uploads transcripts and downloads what the
+server built, so every machine in remote mode gets the same timeline.
+
+Remote mode is on when `${CLAUDE_CONFIG_DIR:-~/.claude}/recall-remote.json`
+exists (`{"url": "<server URL>", "token": "<your token>"}`), or when both
+`RECALL_SERVER_URL` and `RECALL_TOKEN` are set where hooks can see them.
+DEPLOY.md shows how to write the file with owner-only permissions. Remote mode
+needs the plugin install: `install.sh` adds no sync hooks, and its daily
+launchd/cron jobs do not check for remote mode. Once it is on:
+
+- The local build stops. `work-timeline.py --hook` and the daily synthesis exit
+  at once, and this machine runs no `claude -p` summaries.
+- The `Stop` hook runs `client/recall-sync.py --stop`. At most once every 10
+  minutes it uploads new transcript bytes (`client/recall-upload.py`), then
+  downloads.
+- The `SessionStart` hook runs `client/recall-sync.py --pull`, which only
+  downloads.
+- A download fetches each `work-timeline/` file whose sha256 differs from your
+  copy. It writes a file only when the body matches the sha256 the server
+  listed, and writes to a temp file first, then renames it into place. Files
+  that exist only on your machine stay. While the server is building (HTTP
+  409), the download is skipped until the next hook.
+- `recall` and the recall gate keep reading your local
+  `~/.claude/work-timeline/`, so searches stay local and fast.
+- The sync log is `~/.claude/scripts/recall-sync.log`.
+
+Without remote mode the sync hooks exit at once: no output, no network.
+
+If you already have local history, push it before you turn remote mode on, while
+no session is running a local build:
+
+```bash
+RECALL_SERVER_URL=<url> RECALL_TOKEN=<token> python3 client/recall-push-outputs.py --prune --verify
+```
+
+`--prune` deletes `work-timeline/` files that exist only on the server (never
+the server's `state.json`). `--verify` exits 1 unless the server's file list
+matches your local files path for path and sha256 for sha256. Run it again if a
+local build changed a file in between. Push from one machine only: run from a
+second machine, it would replace every server file that machine also has, and
+`--prune` would delete every file only the first machine had.
+
+Claude Code deletes transcripts older than 30 days by default; the server keeps
+them. To search those, use the server's MCP tool `recall_raw` (DEPLOY.md shows
+how to register the MCP server). Remote mode stores your transcripts and
+timeline on your server and its R2 bucket, so read *Privacy & secrets* and
+DEPLOY.md's security notes first.
+
 ## ⚠️ Privacy & secrets
 
 The timeline contains **raw prompt text**, which can include tokens, passwords, and

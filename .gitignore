@@ -20,3 +20,8 @@ eval/cases.local.json
 # Server (Phase 0+) — virtualenv and build artifacts
 server/.venv/
 *.egg-info/
+
+# Cloudflare Worker — installed deps and wrangler's local cache (holds the
+# Cloudflare account id/name in cache/wrangler-account.json)
+node_modules/
+.wrangler/
