@@ -6,10 +6,10 @@ description = "Server-side port of the claude-code-recall work-timeline pipeline
 # PEP 604 unions (str | None) that 3.9's get_type_hints can't evaluate.
 requires-python = ">=3.10"
 dependencies = [
-    "anthropic>=0.40",
+    "anthropic>=0.40,<1",
     "fastapi>=0.115",
     "uvicorn>=0.30",
-    "mcp>=1.10",
+    "mcp>=1.10,<2",  # 2.x renamed FastMCP to MCPServer
 ]
 
 [project.optional-dependencies]
