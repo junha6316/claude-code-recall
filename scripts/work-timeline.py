@@ -625,6 +625,13 @@ def _recently_ticked(now):
         return False
 
 
+def remote_mode():
+    """A recall server builds the timeline (client/recall-sync.py downloads it):
+    RECALL_SERVER_URL + RECALL_TOKEN are set, or recall-remote.json exists."""
+    return bool((os.environ.get("RECALL_SERVER_URL") and os.environ.get("RECALL_TOKEN"))
+                or os.path.exists(os.path.join(CONFIG_DIR, "recall-remote.json")))
+
+
 def cmd_hook():
     """Hook entrypoint (Stop / SessionStart). Debounced and non-blocking: it spawns a
     detached worker and returns immediately, so it never adds latency to the session
@@ -632,6 +639,8 @@ def cmd_hook():
     # The worker's `claude -p` summary spawns a headless session whose own Stop hook
     # would re-enter here. CCRECALL_INTERNAL (set in run_claude) marks that case.
     if os.environ.get("CCRECALL_INTERNAL"):
+        return
+    if remote_mode():
         return
     now = datetime.now(local_tz())
     if _recently_ticked(now):

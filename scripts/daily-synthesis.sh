@@ -17,6 +17,10 @@ STAMP="$CLAUDE_DIR/scripts/.ccrecall-daily-stamp"
 LOG="$CLAUDE_DIR/scripts/work-timeline.log"
 TODAY="$(date +%Y-%m-%d)"
 
+# Remote mode: the recall server runs the daily synthesis; leave the stamp alone.
+[ -n "${RECALL_SERVER_URL:-}" ] && [ -n "${RECALL_TOKEN:-}" ] && exit 0
+[ -e "$CLAUDE_DIR/recall-remote.json" ] && exit 0
+
 [ -f "$STAMP" ] && [ "$(cat "$STAMP" 2>/dev/null)" = "$TODAY" ] && exit 0
 mkdir -p "$CLAUDE_DIR/scripts"
 echo "$TODAY" > "$STAMP"

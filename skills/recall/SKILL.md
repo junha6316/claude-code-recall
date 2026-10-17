@@ -54,6 +54,7 @@ python3 "<skill dir>/recall.py" "<terms>" --raw --since YYYY-MM-DD [--until YYYY
 - `--raw` returns only messages that contain **all** of the terms (AND). Don't pass too many terms.
 - Narrowing with `--since` is fast (avoids scanning the entire raw history).
 - For deeper context, open the `.jsonl` path printed in the results with **Read** to see the surrounding session.
+- Claude Code deletes local transcripts after 30 days by default. For older raw conversations, use the `recall_raw` tool of the recall MCP server if it is connected.
 
 ## Answering principles
 

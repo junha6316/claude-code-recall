@@ -73,7 +73,7 @@ def http(method, path, data=None, headers=None):
     req.add_header("User-Agent", "recall-upload/1.0")
     for k, v in (headers or {}).items():
         req.add_header(k, v)
-    return urllib.request.urlopen(req, timeout=60)
+    return urllib.request.urlopen(req, timeout=240)   # a cold server restores before answering
 
 
 def post_delta(relpath, base_offset, data, truncate=False):

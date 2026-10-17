@@ -9,6 +9,15 @@
             "async": true
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "PY=/Library/Developer/CommandLineTools/usr/bin/python3; [ -x \"$PY\" ] || PY=python3; \"$PY\" \"${CLAUDE_PLUGIN_ROOT}/client/recall-sync.py\" --stop --log",
+            "async": true
+          }
+        ]
       }
     ],
     "SessionStart": [
@@ -26,6 +35,15 @@
           {
             "type": "command",
             "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/daily-synthesis.sh\"",
+            "async": true
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "PY=/Library/Developer/CommandLineTools/usr/bin/python3; [ -x \"$PY\" ] || PY=python3; \"$PY\" \"${CLAUDE_PLUGIN_ROOT}/client/recall-sync.py\" --pull --log",
             "async": true
           }
         ]
