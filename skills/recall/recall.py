@@ -35,6 +35,8 @@ PROJECTS_DIR = os.path.join(CONFIG_DIR, "projects")
 REMOTE_FILE = os.path.join(CONFIG_DIR, "recall-remote.json")
 REMOTE_TIMEOUT = 25
 UNKNOWN_MACHINE = "unknown machine"
+SID_RE = re.compile(r"[0-9a-fA-F-]{8,36}")
+SESSION_COUNT = 30
 
 LINE_TRUNC = 200          # max length when displaying a matched line
 MAX_LINES_PER_HIT = 8     # number of matched lines to show per block
@@ -541,12 +543,93 @@ def print_remote_raw(cfg, query, since, until, project, limit, timeout):
                                            (h.get("sid") or "")[:8], machine))
         print("    %s" % h.get("snippet"))
         print("    ↳ server: %s (original on: %s)" % (h.get("relpath"), machine))
+        print('    ↳ read: python3 "%s" --session %s --around "%s"'
+              % (os.path.abspath(__file__), (h.get("sid") or "")[:8], h.get("ts") or ""))
         print()
+
+
+def fetch_session(cfg, sid, around, start, count, timeout):
+    params = {"count": count}
+    if around:
+        params["around"] = around
+    if start is not None:
+        params["start"] = start
+    req = urllib.request.Request(
+        "%s/v1/raw/session/%s?%s" % (cfg[0], urllib.parse.quote(sid), urllib.parse.urlencode(params)),
+        headers={"Authorization": "Bearer " + cfg[1], "User-Agent": "recall-upload/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def print_session(sid, around, start, count, timeout, use_remote=True):
+    """Read a conversation stored only on the recall server (another
+    machine's), a window of messages at a time."""
+    if not SID_RE.fullmatch(sid):
+        print("--session takes a session id (or its first 8+ characters) from a hit.")
+        return
+    local = sorted(glob.glob(os.path.join(PROJECTS_DIR, "*", sid.lower() + "*.jsonl")))
+    if local:
+        print("This session is on this machine; Read it directly:")
+        for path in local:
+            print("    ↳ %s" % path)
+        return
+    cfg = remote_config() if use_remote else None
+    if not cfg:
+        print("No local transcript for %s and no recall server configured." % sid)
+        return
+    try:
+        data = fetch_session(cfg, sid, around, start, count, timeout)
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read().decode("utf-8")).get("detail")
+        except (ValueError, AttributeError, OSError):
+            detail = None
+        if e.code == 404 and detail == "no such session":
+            print("The recall server has no session %s." % sid)
+        elif e.code == 409 and isinstance(detail, dict):
+            print("Session id %s matches several conversations; pass more characters:" % sid)
+            for m in detail.get("matches") or []:
+                print("    %s" % m)
+        elif e.code >= 500:
+            print("Recall server did not answer (HTTP %d). It may be waking up (a cold start can "
+                  "take a few minutes); retry later." % e.code)
+        else:
+            print("Recall server error for session %s: HTTP %d %s%s"
+                  % (sid, e.code, e.reason, (" (%s)" % detail) if detail else ""))
+        return
+    except (urllib.error.URLError, socket.timeout, OSError, ValueError) as e:
+        print("Recall server did not answer (%s). It may be waking up (a cold start can "
+              "take a few minutes); retry later." % e)
+        return
+    msgs = data.get("messages") or []
+    machine = data.get("machine") or UNKNOWN_MACHINE
+    first = data.get("start", 0)
+    last = first + len(msgs)
+    total = data.get("total", 0)
+    print("=== Session %s · %s · %s · messages %d-%d of %d ===" % (
+        data.get("sid"), data.get("project"), machine, first + 1 if msgs else first, last, total))
+    print("    ↳ server: %s (original on: %s)\n" % (data.get("relpath"), machine))
+    for m in msgs:
+        ts = (m.get("ts") or "")[:16].replace("T", " ")
+        print("[%s] %s" % (ts, m.get("role")))
+        for line in (m.get("text") or "").splitlines():
+            print("    " + line)
+        print()
+    # prev_start was computed under this count; paging with another one leaves a gap.
+    same_count = "" if count == SESSION_COUNT else " --count %d" % count
+    more = []
+    if first > 0:
+        more.append("earlier: --start %d%s" % (data.get("prev_start", 0), same_count))
+    if last < total:
+        more.append("later: --start %d%s" % (last, same_count))
+    if more:
+        print("(%s)" % " · ".join(more))
 
 
 def main():
     ap = argparse.ArgumentParser(description="Search past Claude Code work")
-    ap.add_argument("query", help="search terms (multiple keywords separated by spaces)")
+    ap.add_argument("query", nargs="?", default="",
+                    help="search terms (multiple keywords separated by spaces)")
     ap.add_argument("--raw", action="store_true", help="search raw transcripts (Tier 2)")
     ap.add_argument("--since", help="only on or after YYYY-MM-DD (raw)")
     ap.add_argument("--until", help="only on or before YYYY-MM-DD (raw, inclusive)")
@@ -556,7 +639,18 @@ def main():
                     help="with --raw, skip the recall server fallback")
     ap.add_argument("--remote-timeout", type=float, default=REMOTE_TIMEOUT,
                     help="seconds to wait for the recall server (default %d)" % REMOTE_TIMEOUT)
+    ap.add_argument("--session", metavar="SID",
+                    help="read another machine's conversation from the recall server")
+    ap.add_argument("--around", help="with --session, open the window at this time")
+    ap.add_argument("--start", type=int, help="with --session, first message index")
+    ap.add_argument("--count", type=int, default=SESSION_COUNT,
+                    help="with --session, messages per window (default %d)" % SESSION_COUNT)
     args = ap.parse_args()
+
+    if args.session:
+        print_session(args.session, args.around, args.start, args.count,
+                      args.remote_timeout, use_remote=not args.no_remote)
+        return
 
     terms = terms_of(args.query)
     if not terms:

@@ -9,12 +9,14 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import shutil
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest import mock
 
@@ -138,6 +140,7 @@ class RawFallbackTest(unittest.TestCase):
         for k in ("RECALL_SERVER_URL", "RECALL_TOKEN"):
             os.environ.pop(k, None)
         self.hits = []
+        self.body = None   # a full JSON body instead of {"hits": ...} (session reads)
         self.delay = 0
         self.requests = []
         self.status = 200
@@ -147,7 +150,8 @@ class RawFallbackTest(unittest.TestCase):
             def do_GET(self):
                 outer.requests.append((self.path, dict(self.headers)))
                 time.sleep(outer.delay)
-                body = json.dumps({"hits": outer.hits}).encode("utf-8")
+                payload = outer.body if outer.body is not None else {"hits": outer.hits}
+                body = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
                 self.send_response(outer.status)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -247,6 +251,99 @@ class RawFallbackTest(unittest.TestCase):
                 contextlib.redirect_stdout(out):
             recall.main()
         self.assertIn("waking up", out.getvalue())
+
+    # --session: read another machine's conversation through the server
+
+    def run_session(self, *args, remote=True):
+        for k in ("RECALL_SERVER_URL", "RECALL_TOKEN"):
+            os.environ.pop(k, None)
+        if remote:
+            os.environ["RECALL_SERVER_URL"] = self.url
+            os.environ["RECALL_TOKEN"] = TOKEN
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["recall.py", "--session"] + list(args)), \
+                contextlib.redirect_stdout(out):
+            recall.main()
+        return out.getvalue()
+
+    def test_server_hit_prints_a_ready_read_command(self):
+        self.hits = [self.server_hit("-p/there0001.jsonl", "there0001-aaaa")]
+        out = self.run_main()
+        self.assertIn('--session there000 --around "2026-10-20T10:00:00+09:00"', out)
+        self.assertIn('python3 "%s"' % os.path.abspath(recall.__file__), out)
+
+    def test_read_command_pasted_into_a_shell_sends_the_exact_time(self):
+        self.hits = [self.server_hit("-p/beef0002-aaaa.jsonl", "beef0002-aaaa")]
+        line = next(ln for ln in self.run_main().splitlines() if "↳ read:" in ln)
+        argv = shlex.split(line.split("↳ read:", 1)[1])
+        self.assertEqual(argv[2:4], ["--session", "beef0002"])
+        self.requests.clear()
+        self.body = {"sid": "beef0002-aaaa", "total": 40, "start": 0, "messages": []}
+        out = self.run_session(*argv[3:])
+        path = self.requests[0][0]
+        self.assertIn("around=2026-10-20T10%3A00%3A00%2B09%3A00", path)   # '+' is not a space
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+        self.assertEqual(query["around"], ["2026-10-20T10:00:00+09:00"])
+        self.assertIn("(later: --start 0)", out)   # default count is not repeated
+
+    def test_session_window_from_the_server(self):
+        self.body = {"sid": "beef0001-aaaa", "relpath": "-p/beef0001-aaaa.jsonl",
+                     "project": "proj", "machine": "MacBook Pro", "total": 50, "start": 40,
+                     "prev_start": 25,   # the server's, not start - count (budget-cut pages)
+                     "messages": [
+                         {"index": 40, "ts": "2026-10-20T10:00:00+09:00", "role": "user",
+                          "text": "why does it fail?"},
+                         {"index": 41, "ts": "2026-10-20T10:01:00+09:00", "role": "assistant",
+                          "text": "Because of X.\n[tool: Bash] {\"command\": \"ls\"}"}]}
+        out = self.run_session("beef0001", "--around", "2026-10-20 10:00", "--count", "2")
+        self.assertIn("=== Session beef0001-aaaa · proj · MacBook Pro · messages 41-42 of 50 ===", out)
+        self.assertIn("↳ server: -p/beef0001-aaaa.jsonl (original on: MacBook Pro)", out)
+        self.assertIn("[2026-10-20 10:00] user\n    why does it fail?", out)
+        self.assertIn("    [tool: Bash]", out)
+        # --count rides along: prev_start was computed under it
+        self.assertIn("(earlier: --start 25 --count 2 · later: --start 42 --count 2)", out)
+        path, headers = self.requests[0]
+        self.assertTrue(path.startswith("/v1/raw/session/beef0001?"))
+        self.assertIn("around=2026-10-20+10%3A00", path)
+        self.assertIn("count=2", path)
+        self.assertEqual(headers["Authorization"], "Bearer " + TOKEN)
+
+    def test_session_on_this_machine_is_not_fetched(self):
+        self.write_local("abcdef12-3456.jsonl", rec("user", "2026-10-20T01:00:00Z", "hi"))
+        out = self.run_session("abcdef12")
+        self.assertIn("on this machine", out)
+        self.assertIn(os.path.join(self.projects, "-p", "abcdef12-3456.jsonl"), out)
+        self.assertEqual(self.requests, [])
+
+    def test_session_missing_ambiguous_and_unconfigured(self):
+        self.status, self.body = 404, {"detail": "no such session"}
+        self.assertIn("has no session ffffffff", self.run_session("ffffffff"))
+        self.status, self.body = 409, {"detail": {"matches": ["-a/abcd1234-1.jsonl",
+                                                              "-b/abcd1234-2.jsonl"]}}
+        out = self.run_session("abcd1234")
+        self.assertIn("matches several conversations", out)
+        self.assertIn("-b/abcd1234-2.jsonl", out)
+        self.requests.clear()
+        self.assertIn("no recall server configured", self.run_session("abcd1234", remote=False))
+        self.assertIn("session id", self.run_session("../etc"))
+        self.assertEqual(self.requests, [])
+
+    def test_session_server_errors_say_what_went_wrong(self):
+        self.status, self.body = 404, {"detail": "Not Found"}   # server without the route
+        out = self.run_session("abcd1234")
+        self.assertNotIn("has no session", out)
+        self.assertIn("HTTP 404", out)
+        self.status, self.body = 400, {"detail": "Invalid isoformat string: 'oops'"}
+        self.assertIn("Invalid isoformat string", self.run_session("abcd1234", "--around", "oops"))
+        self.status, self.body = 503, {"detail": "container is starting"}
+        self.assertIn("waking up", self.run_session("abcd1234"))
+        self.status, self.body = 404, b"<html>Not Found</html>"   # a proxy's page
+        out = self.run_session("abcd1234")
+        self.assertNotIn("has no session", out)
+        self.assertIn("HTTP 404 Not Found\n", out)
+        self.status, self.body = 400, ["not", "a", "dict"]
+        self.assertIn("HTTP 400 Bad Request\n", self.run_session("abcd1234"))
+
 
 if __name__ == "__main__":
     unittest.main()
