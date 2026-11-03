@@ -233,7 +233,15 @@ def parse_items(recall_out):
 # in work-timeline-threads.py). Matched there, they only repeat the header.
 # Files not rewritten since before the header was translated keep Korean keys.
 THREAD_META_RE = re.compile(
-    r"# |- (?:slug|project|subject|branch|span|프로젝트|브랜치|기간): ")
+    r"# |- (?:slug|project|subject|branch|span|machine|프로젝트|브랜치|기간): ")
+
+
+def remote_mode():
+    """Whether a recall server is configured. Reads local config only; the
+    gate never calls the server (hook timeout is 25 s)."""
+    if os.environ.get("RECALL_SERVER_URL") and os.environ.get("RECALL_TOKEN"):
+        return True
+    return os.path.exists(_recall.REMOTE_FILE)
 
 
 def clip(s, n):
@@ -331,6 +339,9 @@ def shape(recall_out, prompt, kws, stats=None):
         directive = ("If nothing below fits, re-run with more precise keywords: %s"
                      % rerun)
 
+    if remote_mode():
+        directive += (" For exact phrases, `--raw` also searches other machines' "
+                      "transcripts through the recall server.")
     head = (
         "[recall enforcement hook] This prompt was detected as a recall question "
         "about past work. Per the CLAUDE.md recall rule, do not rely on memory or "

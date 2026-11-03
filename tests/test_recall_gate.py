@@ -401,6 +401,33 @@ class ShapeTest(unittest.TestCase):
             self.assertTrue(listed(ctx, lines), lines)
 
 
+class RemoteGuidanceTest(unittest.TestCase):
+    def inject(self, env, remote_file):
+        fake = mock.Mock(stdout=recall_output(1, 1) + "\n")
+        with mock.patch.dict(os.environ, env_without_key(**env), clear=True), \
+                mock.patch.object(gate._recall, "REMOTE_FILE", remote_file), \
+                mock.patch.object(gate.subprocess, "run", return_value=fake) as run, \
+                mock.patch.object(gate.urllib.request, "urlopen") as urlopen:
+            out = gate.run({"prompt": PROMPT})
+        urlopen.assert_not_called()
+        self.assertNotIn("--raw", run.call_args[0][0])
+        return json.loads(out)["hookSpecificOutput"]["additionalContext"]
+
+    def test_remote_mode_adds_raw_hint_without_calling_the_server(self):
+        ctx = self.inject({"RECALL_SERVER_URL": "http://x", "RECALL_TOKEN": "t"}, "/nonexistent")
+        self.assertIn("`--raw` also searches", ctx)
+
+    def test_remote_file_counts_as_remote_mode(self):
+        with tempfile.NamedTemporaryFile() as f:
+            self.assertIn("`--raw` also searches", self.inject({}, f.name))
+
+    def test_local_mode_has_no_hint(self):
+        self.assertNotIn("`--raw` also searches", self.inject({}, "/nonexistent"))
+
+    def test_machine_header_line_is_metadata(self):
+        self.assertTrue(gate.THREAD_META_RE.match("- machine: MacBook, Mac mini"))
+
+
 class JevTest(unittest.TestCase):
     def use(self, respond=None, url=None, key="test-key"):
         """Point the gate at a mock (or a raw url) with the recall key set."""

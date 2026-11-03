@@ -15,6 +15,11 @@ Usage:
 """
 import os
 import re
+import sys
+import socket
+import urllib.error
+import urllib.parse
+import urllib.request
 import json
 import glob
 import math
@@ -27,6 +32,9 @@ CONFIG_DIR = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude"
 TIMELINE_DIR = os.path.join(CONFIG_DIR, "work-timeline")
 THREADS_DIR = os.path.join(TIMELINE_DIR, "threads")
 PROJECTS_DIR = os.path.join(CONFIG_DIR, "projects")
+REMOTE_FILE = os.path.join(CONFIG_DIR, "recall-remote.json")
+REMOTE_TIMEOUT = 25
+UNKNOWN_MACHINE = "unknown machine"
 
 LINE_TRUNC = 200          # max length when displaying a matched line
 MAX_LINES_PER_HIT = 8     # number of matched lines to show per block
@@ -467,7 +475,7 @@ def search_raw(terms, since, until, project, limit):
                     hits.append((lt, typ, proj, path, snippet))
         except OSError:
             continue
-    hits.sort(key=lambda h: h[0])
+    hits.sort(key=lambda h: h[0], reverse=True)
     return hits[:limit]
 
 
@@ -485,6 +493,57 @@ def print_raw_hits(hits, terms, project):
         print()
 
 
+def remote_config():
+    """(url, token) from env or recall-remote.json, else None."""
+    url, token = os.environ.get("RECALL_SERVER_URL"), os.environ.get("RECALL_TOKEN")
+    if not (url and token):
+        try:
+            with open(REMOTE_FILE, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+        except (OSError, ValueError):
+            return None
+        url, token = cfg.get("url"), cfg.get("token")
+        if not (isinstance(url, str) and url and isinstance(token, str) and token):
+            return None
+    return url.rstrip("/"), token
+
+
+def fetch_remote_raw(cfg, query, since, until, project, limit, timeout):
+    params = {"q": query, "limit": limit}
+    for k, v in (("since", since), ("until", until), ("project", project)):
+        if v:
+            params[k] = v
+    req = urllib.request.Request(
+        "%s/v1/raw?%s" % (cfg[0], urllib.parse.urlencode(params)),
+        headers={"Authorization": "Bearer " + cfg[1], "User-Agent": "recall-upload/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8")).get("hits") or []
+
+
+def print_remote_raw(cfg, query, since, until, project, limit, timeout):
+    """Hits from other machines via the recall server. A slow or unreachable
+    server only costs a notice; the local results are already printed."""
+    try:
+        hits = fetch_remote_raw(cfg, query, since, until, project, limit, timeout)
+    except (urllib.error.URLError, socket.timeout, OSError, ValueError) as e:
+        print("Recall server did not answer (%s). It may be waking up (a cold start can "
+              "take a few minutes); retry later to include other machines." % e)
+        return
+    hits = [h for h in hits
+            if not os.path.exists(os.path.join(PROJECTS_DIR, h.get("relpath") or ""))]
+    if not hits:
+        return
+    print("=== Other machines (recall server) ===\n")
+    for h in hits:
+        machine = h.get("machine") or UNKNOWN_MACHINE
+        ts = (h.get("ts") or "")[:16].replace("T", " ")
+        print("● %s · %s · [%s] %s · %s" % (ts, h.get("project"), h.get("role"),
+                                           (h.get("sid") or "")[:8], machine))
+        print("    %s" % h.get("snippet"))
+        print("    ↳ server: %s (original on: %s)" % (h.get("relpath"), machine))
+        print()
+
+
 def main():
     ap = argparse.ArgumentParser(description="Search past Claude Code work")
     ap.add_argument("query", help="search terms (multiple keywords separated by spaces)")
@@ -493,6 +552,10 @@ def main():
     ap.add_argument("--until", help="only on or before YYYY-MM-DD (raw, inclusive)")
     ap.add_argument("--project", help="filter by partial project-name match (raw)")
     ap.add_argument("--limit", type=int, default=DEFAULT_LIMIT, help="maximum number of results")
+    ap.add_argument("--no-remote", action="store_true",
+                    help="with --raw, skip the recall server fallback")
+    ap.add_argument("--remote-timeout", type=float, default=REMOTE_TIMEOUT,
+                    help="seconds to wait for the recall server (default %d)" % REMOTE_TIMEOUT)
     args = ap.parse_args()
 
     terms = terms_of(args.query)
@@ -503,6 +566,11 @@ def main():
     if args.raw:
         hits = search_raw(terms, args.since, args.until, args.project, args.limit)
         print_raw_hits(hits, terms, args.project)
+        cfg = None if args.no_remote else remote_config()
+        if cfg:
+            sys.stdout.flush()
+            print_remote_raw(cfg, " ".join(terms), args.since, args.until, args.project,
+                             args.limit, args.remote_timeout)
     else:
         registry = load_registry()
         print_thread_hits(search_threads(terms, args.limit, registry), terms)

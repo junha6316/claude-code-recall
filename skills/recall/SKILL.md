@@ -53,6 +53,10 @@ python3 "<skill dir>/recall.py" "<terms>" --raw --since YYYY-MM-DD [--until YYYY
 
 - `--raw` returns only messages that contain **all** of the terms (AND). Don't pass too many terms.
 - Narrowing with `--since` is fast (avoids scanning the entire raw history).
+- Results are newest first.
+- When a recall server is configured (`RECALL_SERVER_URL` + `RECALL_TOKEN`, or `recall-remote.json`), `--raw` also queries it after the local hits and prints an `=== Other machines (recall server) ===` section. Entries ending in `↳ server: <relpath> (original on: <machine>)` exist only on that machine's disk or the server; there is no local file to Read, so quote the snippet and name the machine.
+- Hits whose file exists locally are not repeated in that section. If the server is asleep or slow, a one-line notice says to retry later (a cold start can take a few minutes); the local results are unaffected.
+- `--no-remote` skips the server; `--remote-timeout SECONDS` sets how long to wait for it (default 25).
 - For deeper context, open the `.jsonl` path printed in the results with **Read** to see the surrounding session.
 - Claude Code deletes local transcripts after 30 days by default. For older raw conversations, use the `recall_raw` tool of the recall MCP server if it is connected.
 
