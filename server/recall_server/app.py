@@ -24,7 +24,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from recall_pipeline import late, machines
 
-from . import build, jev, machines as machine_views, search, storage, ui
+from . import build, jev, machines as machine_views, search, sessions, storage, ui
 from .config import ServerConfig, Tenant
 from .r2 import R2Config, R2Sync
 from .tenants import TenantStore
@@ -321,6 +321,22 @@ def raw_search(q: str = "", since: str | None = None, until: str | None = None,
     except ValueError:
         raise HTTPException(status_code=400, detail="since/until must be YYYY-MM-DD")
     return {"hits": hits}
+
+
+@app.get("/v1/raw/session/{sid}")
+def raw_session(sid: str, around: str | None = None, start: int | None = None,
+                count: int = sessions.DEFAULT_COUNT, tenant: Tenant = Depends(get_tenant)):
+    """A window of one stored transcript as plain messages (sync route →
+    threadpool). `sid` may be an 8+ character prefix of the session id."""
+    try:
+        return sessions.window(tenant.ctx, sid, around=around, start=start, count=count)
+    except sessions.Ambiguous as e:
+        raise HTTPException(status_code=409,
+                            detail={"error": "ambiguous session id", "matches": e.relpaths})
+    except sessions.NotFound:
+        raise HTTPException(status_code=404, detail="no such session")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.get("/v1/busy")
