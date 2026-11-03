@@ -378,7 +378,7 @@ class PushOutputsTest(FakeServerCase):
         return self.run_script(PUSH, args, **self.remote_env())
 
     def test_prune_deletes_only_files_that_exist_only_on_the_server(self):
-        r = self.push("--prune")
+        r = self.push("--prune", "--confirm-delete", "2", "--include-state")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(sorted(self.srv.calls("DELETE")), [
             "/v1/outputs/work-timeline/2026-09-01.md",
@@ -400,14 +400,53 @@ class PushOutputsTest(FakeServerCase):
         self.assertIn("work-timeline/2026-09-01.md", self.srv.outputs)
         self.assertIn("work-timeline/threads/old.md", self.srv.outputs)
 
+    def test_prune_refuses_without_or_with_a_wrong_confirm_count(self):
+        for extra in ([], ["--confirm-delete", "1"], ["--confirm-delete", "3"]):
+            r = self.push("--prune", *extra)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("would delete 2 server files", r.stderr)
+            self.assertIn("work-timeline/2026-09-01.md", r.stderr)
+            self.assertEqual(self.srv.calls("DELETE"), [])
+
+    def test_state_files_are_skipped_unless_include_state(self):
+        self.write_local("scripts/.work-timeline-state.json", b'{"last_processed_epoch": 9}')
+        self.write_local("work-timeline/threads/_cursor.json", b'{"c": 1}')
+        r = self.push()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("skipped state files", r.stdout)
+        self.assertEqual(self.srv.outputs["state.json"], b'{"last_processed_epoch": 1}')
+        self.assertNotIn("work-timeline/threads/_cursor.json", self.srv.outputs)
+        self.assertNotIn("work-timeline/threads/_registry.json", self.srv.outputs)
+        r = self.push("--include-state")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.srv.outputs["state.json"], b'{"last_processed_epoch": 9}')
+        self.assertEqual(self.srv.outputs["work-timeline/threads/_cursor.json"], b'{"c": 1}')
+        self.assertEqual(self.srv.outputs["work-timeline/threads/_registry.json"], b"{}")
+
+    def test_skipped_state_files_are_not_pruned_from_the_server(self):
+        self.srv.outputs["work-timeline/threads/_registry.json"] = b'{"server": 1}'
+        r = self.push("--prune", "--confirm-delete", "2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("/v1/outputs/work-timeline/threads/_registry.json", self.srv.calls("DELETE"))
+        self.assertEqual(self.srv.outputs["work-timeline/threads/_registry.json"], b'{"server": 1}')
+
     def test_verify_passes_when_the_server_matches(self):
-        r = self.push("--prune", "--verify")
+        r = self.push("--prune", "--confirm-delete", "2", "--include-state", "--verify")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("3 files compared, 0 mismatched", r.stdout)
+
+    def test_verify_ignores_state_files_that_were_not_pushed(self):
+        self.srv.outputs["work-timeline/threads/_registry.json"] = b'{"server": 1}'
+        r = self.push("--prune", "--confirm-delete", "2", "--verify")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("2 files compared, 0 mismatched", r.stdout)
+        r = self.push("--include-state", "--verify")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("3 files compared, 0 mismatched", r.stdout)
 
     def test_verify_fails_when_a_server_file_differs(self):
         self.srv.ignore_put = {"work-timeline/2026-10-01.md"}
-        r = self.push("--prune", "--verify")
+        r = self.push("--prune", "--confirm-delete", "2", "--verify")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("work-timeline/2026-10-01.md: sha256 differs", r.stderr)
 

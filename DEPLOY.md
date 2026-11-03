@@ -124,12 +124,17 @@ If you already ran the local pipeline, push its finished outputs so the server
 starts with history instead of re-summarizing everything:
 
 ```bash
-RECALL_SERVER_URL=$URL RECALL_TOKEN=$TOKEN python3 client/recall-push-outputs.py --prune --verify
+RECALL_SERVER_URL=$URL RECALL_TOKEN=$TOKEN python3 client/recall-push-outputs.py --include-state --prune --verify
 ```
 
-`--prune` deletes `work-timeline/` files that exist only on the server (never
-`state.json`). `--verify` exits non-zero unless the server's `work-timeline/`
-files match yours, path for path and sha256 for sha256. Run it while no local
+`--include-state` also uploads the timeline cursor and the threads cursor and
+registry, so server builds continue where the local run stopped; leave it out
+of any later push, or it rewinds the server's cursors. `--prune` deletes
+`work-timeline/` files that exist only on the server (never `state.json`); if
+there are any, it lists them and stops until you rerun with
+`--confirm-delete N`, N being the count it printed. `--verify` exits non-zero
+unless the server's `work-timeline/` files match yours, path for path and
+sha256 for sha256. Run it while no local
 build is running, right before you turn on remote mode, and from one machine
 only: from a second machine `--prune` would delete the first machine's history.
 

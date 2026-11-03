@@ -287,12 +287,17 @@ If you already have local history, push it before you turn remote mode on, while
 no session is running a local build:
 
 ```bash
-RECALL_SERVER_URL=<url> RECALL_TOKEN=<token> python3 client/recall-push-outputs.py --prune --verify
+RECALL_SERVER_URL=<url> RECALL_TOKEN=<token> python3 client/recall-push-outputs.py --include-state --prune --verify
 ```
 
-`--prune` deletes `work-timeline/` files that exist only on the server (never
-the server's `state.json`). `--verify` exits 1 unless the server's file list
-matches your local files path for path and sha256 for sha256. Run it again if a
+`--include-state` also uploads the timeline cursor and the threads cursor and
+registry, so server builds continue where your local run stopped; leave it out
+of any later push, or it rewinds the server's cursors. `--prune` deletes
+`work-timeline/` files that exist only on the server (never the server's
+`state.json`); if there are any, it lists them and stops until you rerun with
+`--confirm-delete N`, N being the count it printed. `--verify` exits 1 unless
+the server's file list matches your local files path for path and sha256 for
+sha256. Run it again if a
 local build changed a file in between. Push from one machine only: run from a
 second machine, it would replace every server file that machine also has, and
 `--prune` would delete every file only the first machine had.

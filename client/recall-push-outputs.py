@@ -11,14 +11,24 @@ Uploads (full-file replace via PUT /v1/outputs/<relpath>):
                                                    so server builds continue
                                                    where the local run stopped)
 
+The state files (state.json, threads/_cursor.json, threads/_registry.json)
+overwrite the server's cursors, so they are uploaded only with --include-state.
+
   --prune   then delete work-timeline/** files that exist only on the server
             (state.json is never deleted; refused when there are no local
-            work-timeline files)
+            work-timeline files, and unless --confirm-delete N is given with N
+            equal to the number of files it would delete)
+  --confirm-delete N
+            the exact number of server files --prune is expected to delete
+  --include-state
+            also upload the state files listed above
   --verify  then check that the server's listing (path + sha256) matches the
-            local work-timeline files exactly; exit 1 on any difference
+            local work-timeline files exactly (the state files only with
+            --include-state); exit 1 on any difference
 
 Usage:
-  RECALL_SERVER_URL=... RECALL_TOKEN=... recall-push-outputs.py [--prune] [--verify]
+  RECALL_SERVER_URL=... RECALL_TOKEN=... recall-push-outputs.py
+      [--include-state] [--prune --confirm-delete N] [--verify]
 """
 import os
 import sys
@@ -38,6 +48,8 @@ STATE_FILE = os.path.join(CONFIG_DIR, "scripts", ".work-timeline-state.json")
 
 SERVER_URL = os.environ.get("RECALL_SERVER_URL", "").rstrip("/")
 TOKEN = os.environ.get("RECALL_TOKEN", "")
+STATE_RELPATHS = ("state.json", "work-timeline/threads/_cursor.json",
+                  "work-timeline/threads/_registry.json")
 WORKERS = int(os.environ.get("RECALL_UPLOAD_WORKERS", "8"))
 
 
@@ -62,15 +74,25 @@ def server_outputs():
             if f.get("path", "").startswith("work-timeline/")}
 
 
-def prune(local):
+def prune(local, confirm):
     """Delete server outputs that have no local counterpart. Returns failures."""
     if not local:
         # A wrong CLAUDE_CONFIG_DIR or a fresh machine would delete every server output.
         print("  ! prune refused: no local work-timeline files in %s" % TIMELINE_DIR,
               file=sys.stderr)
         return 1
+    doomed = sorted(set(server_outputs()) - set(local))
+    if doomed and confirm != len(doomed):
+        print("  ! prune refused: it would delete %d server files; pass --confirm-delete %d "
+              "to proceed%s" % (len(doomed), len(doomed),
+                                "" if confirm is None else " (got %d)" % confirm), file=sys.stderr)
+        for relpath in doomed[:20]:
+            print("    - %s" % relpath, file=sys.stderr)
+        if len(doomed) > 20:
+            print("    ... and %d more" % (len(doomed) - 20), file=sys.stderr)
+        return 1
     failed = 0
-    for relpath in sorted(set(server_outputs()) - set(local)):
+    for relpath in doomed:
         try:
             request("DELETE", "/v1/outputs/%s" % urllib.parse.quote(relpath))
             print("  - %s" % relpath)
@@ -81,11 +103,13 @@ def prune(local):
     return failed
 
 
-def verify(local):
-    """Compare the server listing with local sha256s. Returns the mismatch count."""
+def verify(local, skip=()):
+    """Compare the server listing with local sha256s, except `skip` paths.
+    Returns the mismatch count."""
     remote = server_outputs()
     bad = 0
-    for relpath in sorted(set(remote) | set(local)):
+    compared = (set(remote) | set(local)) - set(skip)
+    for relpath in sorted(compared):
         if relpath not in remote:
             why = "missing on the server"
         elif relpath not in local:
@@ -97,7 +121,7 @@ def verify(local):
             why = "sha256 differs"
         print("  ! %s: %s" % (relpath, why), file=sys.stderr)
         bad += 1
-    print("verify: %d files compared, %d mismatched" % (len(set(remote) | set(local)), bad))
+    print("verify: %d files compared, %d mismatched" % (len(compared), bad))
     return bad
 
 
@@ -107,6 +131,10 @@ def main():
                     help="delete work-timeline/** files that exist only on the server")
     ap.add_argument("--verify", action="store_true",
                     help="exit 1 unless the server listing matches the local files")
+    ap.add_argument("--confirm-delete", type=int, metavar="N",
+                    help="number of server files --prune must delete (required with --prune)")
+    ap.add_argument("--include-state", action="store_true",
+                    help="also upload state.json and threads/_cursor.json, _registry.json")
     args = ap.parse_args()
 
     if not SERVER_URL or not TOKEN:
@@ -121,6 +149,14 @@ def main():
             jobs.append((p, "work-timeline/threads/%s" % os.path.basename(p)))
     if os.path.exists(STATE_FILE):
         jobs.append((STATE_FILE, "state.json"))
+
+    # Everything is "local" for --prune, even state files that are not uploaded
+    local = {relpath: path for path, relpath in jobs if relpath.startswith("work-timeline/")}
+    if not args.include_state:
+        skipped = [r for _, r in jobs if r in STATE_RELPATHS]
+        jobs = [j for j in jobs if j[1] not in STATE_RELPATHS]
+        if skipped:
+            print("skipped state files (use --include-state): %s" % ", ".join(skipped))
 
     def work(job):
         path, relpath = job
@@ -142,12 +178,11 @@ def main():
             total += n
     print("outputs pushed: %d files (%d bytes), %d failed" % (done, total, failed))
 
-    local = {relpath: path for path, relpath in jobs if relpath.startswith("work-timeline/")}
     try:
         if args.prune:
-            failed += prune(local)
+            failed += prune(local, args.confirm_delete)
         if args.verify:
-            failed += verify(local)
+            failed += verify(local, () if args.include_state else STATE_RELPATHS)
     except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError) as e:
         print("  ! listing: %s" % e, file=sys.stderr)   # e.g. 409 while the server builds
         failed += 1
