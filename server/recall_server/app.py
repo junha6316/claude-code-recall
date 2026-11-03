@@ -18,10 +18,13 @@ import contextvars
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from pydantic import BaseModel
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-from . import build, jev, search, storage, ui
+from recall_pipeline import late, machines
+
+from . import build, jev, machines as machine_views, search, storage, ui
 from .config import ServerConfig, Tenant
 from .r2 import R2Config, R2Sync
 from .tenants import TenantStore
@@ -145,7 +148,7 @@ async def recall_search(query: str, limit: int = 15) -> str:
 
 
 @mcp.tool()
-def recall_raw(query: str, since: str | None = None, until: str | None = None,
+async def recall_raw(query: str, since: str | None = None, until: str | None = None,
                project: str | None = None, limit: int = 15) -> str:
     """Search raw conversation transcripts for exact phrases/code/errors.
     Narrow with since/until (YYYY-MM-DD) — unbounded raw scans are slow."""
@@ -153,8 +156,12 @@ def recall_raw(query: str, since: str | None = None, until: str | None = None,
     terms = search.terms_of(query)
     if not terms:
         return "Search query is empty."
-    hits = search.search_raw(tenant.ctx, terms, since=since, until=until,
-                             project=project, limit=limit)
+    try:
+        hits = await asyncio.to_thread(machine_views.raw_hits, tenant.ctx, terms,
+                                       since=since, until=until,
+                                       project=project or None, limit=limit)
+    except ValueError:
+        return "since/until must be YYYY-MM-DD."
     return search.render_raw(terms, hits, project)
 
 
@@ -200,12 +207,19 @@ def list_files(tenant: Tenant = Depends(get_tenant)):
 async def ingest(project: str, session_file: str, request: Request,
                  tenant: Tenant = Depends(get_tenant),
                  x_base_offset: int = Header(...),
-                 x_truncate: bool = Header(default=False)):
+                 x_truncate: bool = Header(default=False),
+                 x_recall_machine: str | None = Header(default=None)):
+    if x_recall_machine is not None and not machines.valid_id(x_recall_machine):
+        raise HTTPException(status_code=400, detail="invalid X-Recall-Machine")
     data = await request.body()
     if len(data) > cfg.ingest_max_body_bytes:
         raise HTTPException(status_code=413, detail="delta too large")
     if not storage.check_ingest_budget(tenant.ctx, len(data), cfg.ingest_daily_byte_cap):
         raise HTTPException(status_code=429, detail="daily ingest byte cap reached")
+    try:
+        prev_size = os.path.getsize(storage._target(tenant.ctx, project, session_file))
+    except (OSError, storage.BadSegment):
+        prev_size = 0
     try:
         new_size = storage.append_delta(tenant.ctx, project, session_file,
                                         x_base_offset, data, truncate=x_truncate)
@@ -218,8 +232,95 @@ async def ingest(project: str, session_file: str, request: Request,
         # Durable before ack — a post-ack sleep must not lose the delta.
         relpath = "projects/%s/%s" % (project, session_file)
         await asyncio.to_thread(r2.push_file, tenant.tenant_id, tenant.ctx, relpath)
+    try:
+        if await asyncio.to_thread(late.mark_late_records, tenant.ctx, project,
+                                   session_file, data, x_base_offset, prev_size,
+                                   x_truncate) and r2 is not None:
+            await asyncio.to_thread(r2.push_file, tenant.tenant_id, tenant.ctx,
+                                    late.DIRTY_FILE)
+    except Exception as e:
+        print("[late] failed to record late buckets: %s" % e)
     scheduler.schedule(tenant.tenant_id, tenant.ctx)
+    if x_recall_machine is not None:
+        await asyncio.to_thread(machines.record_file, tenant.ctx,
+                                "%s/%s" % (project, session_file), x_recall_machine,
+                                _machines_pusher(tenant))
     return {"size": new_size}
+
+
+def _machines_pusher(tenant: Tenant):
+    if r2 is None:
+        return None
+    return lambda: r2.push_file(tenant.tenant_id, tenant.ctx, "machines.json")
+
+
+class LabelBody(BaseModel):
+    label: str
+
+
+class ClaimBody(BaseModel):
+    files: list[str]
+
+
+MAX_CLAIM_FILES = 5000
+
+
+def _require_machine_id(machine_id: str):
+    if not machines.valid_id(machine_id):
+        raise HTTPException(status_code=400, detail="invalid machine id")
+
+
+@app.put("/v1/machines/{machine_id}")
+async def put_machine(machine_id: str, body: LabelBody,
+                      tenant: Tenant = Depends(get_tenant)):
+    _require_machine_id(machine_id)
+    label = body.label.strip()
+    if not 1 <= len(label) <= machines.MAX_LABEL_CHARS:
+        raise HTTPException(status_code=400, detail="label must be 1..64 characters")
+    await asyncio.to_thread(machines.set_label, tenant.ctx, machine_id, label,
+                            _machines_pusher(tenant))
+    return {"id": machine_id, "label": label}
+
+
+@app.post("/v1/machines/{machine_id}/claim")
+async def claim_machine_files(machine_id: str, body: ClaimBody,
+                              tenant: Tenant = Depends(get_tenant)):
+    """Attribute already-uploaded files that have no machine yet."""
+    _require_machine_id(machine_id)
+    if len(body.files) > MAX_CLAIM_FILES:
+        raise HTTPException(status_code=400, detail="too many files")
+
+    def exists(rel):
+        try:
+            project, session_file = rel.split("/")
+            return os.path.isfile(storage._target(tenant.ctx, project, session_file))
+        except (ValueError, storage.BadSegment):
+            return False
+
+    return await asyncio.to_thread(machines.claim, tenant.ctx, machine_id, body.files,
+                                   exists, _machines_pusher(tenant))
+
+
+@app.get("/v1/machines")
+def list_machines(tenant: Tenant = Depends(get_tenant)):
+    return machines.summary(tenant.ctx)
+
+
+@app.get("/v1/raw")
+def raw_search(q: str = "", since: str | None = None, until: str | None = None,
+               project: str | None = None, limit: int = 15,
+               tenant: Tenant = Depends(get_tenant)):
+    """Structured raw-transcript hits, newest first (sync route → threadpool,
+    so a slow scan does not block the event loop)."""
+    terms = search.terms_of(q)
+    if not terms:
+        raise HTTPException(status_code=400, detail="q is empty")
+    try:
+        hits = machine_views.raw_hits(tenant.ctx, terms, since=since, until=until,
+                                      project=project or None, limit=limit)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="since/until must be YYYY-MM-DD")
+    return {"hits": hits}
 
 
 @app.get("/v1/busy")

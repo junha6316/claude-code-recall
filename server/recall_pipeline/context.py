@@ -22,6 +22,7 @@ class TenantContext:
     #   {data_root}/work-timeline/         built timeline output (YYYY-MM-DD.md)
     #   {data_root}/work-timeline/threads/ thread files + _registry.json + _cursor.json
     #   {data_root}/state.json             timeline cursor (last_processed_epoch)
+    #   {data_root}/machines.json          machine labels + which machine uploaded each transcript
     data_root: str
     # Tenant timezone — bucketing and date filenames use this, NOT the server's
     # local tz (review item C: a UTC server bucketing a KST user's day is wrong).
@@ -61,3 +62,7 @@ class TenantContext:
     @property
     def state_file(self) -> str:
         return os.path.join(self.data_root, "state.json")
+
+    @property
+    def machines_file(self) -> str:
+        return os.path.join(self.data_root, "machines.json")

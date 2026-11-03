@@ -20,7 +20,7 @@ import json
 import asyncio
 from datetime import datetime
 
-from recall_pipeline import llm, timeline, rollup, threads, consolidate
+from recall_pipeline import llm, timeline, rollup, threads, consolidate, late
 from recall_pipeline.context import TenantContext
 
 from .config import ServerConfig
@@ -42,13 +42,17 @@ class LLMBudget:
         except Exception:
             return {}
 
-    def check_and_count(self):
+    def check_and_count(self, reserve: int = 0):
+        """Count one call; refuse once `reserve` calls or fewer are left today."""
         today = datetime.now(self.ctx.tz).strftime("%Y-%m-%d")
         st = self._load()
         calls = st.get("calls", 0) if st.get("date") == today else 0
         if calls >= self.daily_cap:
             raise llm.BudgetExceeded(
                 "daily LLM call cap reached (%d) — build resumes tomorrow" % self.daily_cap)
+        if calls >= self.daily_cap - reserve:
+            raise llm.BudgetExceeded(
+                "the last %d LLM calls today are kept for the regular build" % reserve)
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"date": today, "calls": calls + 1}, f)
@@ -56,6 +60,7 @@ class LLMBudget:
 
 
 DAILY_STATE = "daily_state.json"   # {"last_daily": "YYYY-MM-DD"} in tenant tz
+LATE_RESERVE_PCT = 30   # share of the daily LLM cap late re-summaries leave to regular builds
 
 
 def last_daily(ctx: TenantContext) -> str | None:
@@ -85,12 +90,23 @@ def run_build(ctx: TenantContext, daily_cap: int) -> dict:
         # Each stage's failure is isolated so a later stage still runs on the
         # data the earlier stages already committed... except timeline, whose
         # output everything else reads — its failure skips the rest.
-        try:
-            timeline.run_incremental(ctx)
-        except llm.LLMError as e:
-            status["timeline"] = "failed: %s" % e
-            status["rollup"] = status["threads"] = status["consolidate"] = "skipped"
-            return status
+        with late.build_window(ctx):
+            try:
+                timeline.run_incremental(ctx)
+            except llm.LLMError as e:
+                status["timeline"] = "failed: %s" % e
+                status["rollup"] = status["threads"] = status["consolidate"] = "skipped"
+                return status
+            # Late-arrival re-summaries come after the normal step (which keeps
+            # priority) and leave a share of the daily cap to later regular
+            # builds; an LLM error there only leaves buckets dirty for later.
+            llm.before_call = lambda: budget.check_and_count(daily_cap * LATE_RESERVE_PCT // 100)
+            try:
+                late_status = late.run_late(ctx)
+            finally:
+                llm.before_call = budget.check_and_count
+            if late_status:
+                status["late"] = late_status
         # Day-granular stages: once per tenant-local day. Every ingest triggers
         # a build, and re-running them after they all succeeded only spends LLM
         # calls (consolidation re-clusters on every run).

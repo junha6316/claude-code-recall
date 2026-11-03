@@ -17,7 +17,7 @@ import re
 import json
 import glob
 import math
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from recall_pipeline.context import TenantContext
 
@@ -312,67 +312,6 @@ def _project_of(path, cwd):
     return seg[-1] if seg and seg[-1] else "?"
 
 
-def search_raw(ctx: TenantContext, terms, since=None, until=None,
-               project=None, limit=DEFAULT_LIMIT):
-    s_dt = datetime.strptime(since, "%Y-%m-%d").replace(tzinfo=ctx.tz) if since else None
-    u_dt = (datetime.strptime(until, "%Y-%m-%d").replace(tzinfo=ctx.tz) + timedelta(days=1)) if until else None
-    mtime_floor = (s_dt - timedelta(days=1)).timestamp() if s_dt else None
-
-    hits = []
-    for path in glob.glob(os.path.join(ctx.projects_dir, "*", "*.jsonl")):
-        try:
-            if mtime_floor and os.path.getmtime(path) < mtime_floor:
-                continue
-        except OSError:
-            continue
-        cwd = None
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        rec = json.loads(line)
-                    except Exception:
-                        continue
-                    typ = rec.get("type")
-                    if typ == "user" and rec.get("cwd"):
-                        cwd = rec.get("cwd")
-                    if typ not in ("user", "assistant"):
-                        continue
-                    ts = _parse_ts(rec.get("timestamp"))
-                    if ts is None:
-                        continue
-                    lt = ts.astimezone(ctx.tz)
-                    if s_dt and lt < s_dt:
-                        continue
-                    if u_dt and lt >= u_dt:
-                        continue
-                    msg = rec.get("message")
-                    if not isinstance(msg, dict):
-                        continue
-                    text = _extract_text(msg.get("content"))
-                    if not text:
-                        continue
-                    low = text.lower()
-                    if not all(count_term(low, t) for t in terms):
-                        continue
-                    proj = _project_of(path, cwd)
-                    if project and project.lower() not in proj.lower():
-                        continue
-                    snippet = " ".join(text.split())
-                    if len(snippet) > 400:
-                        snippet = snippet[:400] + "…"
-                    sid = os.path.splitext(os.path.basename(path))[0]
-                    hits.append({"time": lt.strftime("%Y-%m-%d %H:%M"), "role": typ,
-                                 "project": proj, "session": sid[:8], "snippet": snippet})
-        except OSError:
-            continue
-    hits.sort(key=lambda h: h["time"])
-    return hits[:limit]
-
-
 # ---------- text rendering (shared by MCP tools) ----------
 
 # Ambiguity gate. When the leading threads score within this fraction of the
@@ -450,12 +389,15 @@ def render_results(terms, thread_hits, timeline_hits, tied=None):
 
 
 def render_raw(terms, hits, project=None):
+    """hits: machines.raw_hits() dicts (newest first)."""
     if not hits:
         return ("No matches in raw conversations (query: %s%s). Try adjusting the date range or keywords."
                 % (" ".join(terms), (", project=" + project) if project else ""))
     out = ["=== Raw conversation search results (%d hits, query: %s) ===\n" % (len(hits), " ".join(terms))]
     for h in hits:
-        out.append("● %s · %s · [%s] %s" % (h["time"], h["project"], h["role"], h["session"]))
+        where = h["project"] + ((" · " + h["machine"]) if h.get("machine") else "")
+        out.append("● %s · %s · [%s] %s" % (h["ts"][:16].replace("T", " "), where,
+                                           h["role"], h["sid"][:8]))
         out.append("    %s" % h["snippet"])
         out.append("")
     return "\n".join(out)

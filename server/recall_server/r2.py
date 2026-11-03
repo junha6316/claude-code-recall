@@ -141,7 +141,7 @@ class R2Sync:
                     full = os.path.join(dirpath, name)
                     yield os.path.relpath(full, ctx.data_root)
         for name in ("state.json", "daily_state.json", "llm_budget.json",
-                     "ingest_budget.json"):
+                     "ingest_budget.json", "dirty_buckets.json", "machines.json"):
             if os.path.exists(os.path.join(ctx.data_root, name)):
                 yield name
 

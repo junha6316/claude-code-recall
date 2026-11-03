@@ -26,7 +26,7 @@ from datetime import datetime, timedelta
 from collections import defaultdict
 
 from .context import TenantContext
-from . import llm, timeline
+from . import llm, machines, timeline
 
 HEADLINE_TRUNC = 120
 DIGEST_PROMPT_TRUNC = 140
@@ -294,6 +294,9 @@ def update_entry(e, s, sid, day_str):
     subj = s.get("subject")
     if subj and subj not in e.setdefault("subjects", []):   # setdefault: pre-subject registry entries
         e["subjects"].append(subj)
+    mid = s.get("machine_id")
+    if mid and mid not in e.setdefault("machines", []):   # setdefault: pre-machine registry entries
+        e["machines"].append(mid)
     br = trackable_branch(s)
     if br and br not in e["branches"]:
         e["branches"].append(br)
@@ -319,13 +322,16 @@ def format_line(s, sid):
         last = flatten(prompts[-1][1], 80)
         if last and last not in head:
             tail = " (last input: %s)" % last
-    return "- `%s` [%s%s] %s%s  ·%s" % (hm, s["project"], br, head, tail, sid[:8])
+    who = s["project"]
+    if s.get("machine"):
+        who += " · " + s["machine"]
+    return "- `%s` [%s%s] %s%s  ·%s" % (hm, who, br, head, tail, sid[:8])
 
 
 THREAD_DATE_RE = re.compile(r"^## (\d{4}-\d{2}-\d{2})\s*$")
 
 
-def render_thread_header(e):
+def render_thread_header(e, machine_labels=None):
     span = e["first_active"]
     if e["last_active"] and e["last_active"] != e["first_active"]:
         span += " ~ " + e["last_active"]
@@ -337,6 +343,9 @@ def render_thread_header(e):
     ]
     if e.get("subjects"):
         lines.append("- subject: %s" % ", ".join(e["subjects"]))
+    if e.get("machines"):
+        labels = machine_labels or {}
+        lines.append("- machine: %s" % ", ".join(labels.get(m) or m for m in e["machines"]))
     lines += [
         "- branch: %s" % (", ".join("`%s`" % b for b in e.get("branches", [])) or "-"),
         "- span: %s  · %d sessions" % (span, e["count"]),
@@ -369,7 +378,7 @@ def write_thread(ctx: TenantContext, slug, e, new_lines_by_date):
             order.append(date)
         sections[date].extend(lines)
     order = sorted(order)
-    out = [render_thread_header(e)]
+    out = [render_thread_header(e, machines.load(ctx)["labels"])]
     for date in order:
         out.append("## %s\n" % date)
         out.append("\n".join(sections[date]) + "\n")
@@ -387,8 +396,9 @@ def day_range(start_date, end_excl):
         d += timedelta(days=1)
 
 
-def run_threads(ctx: TenantContext, since=None, dry_run=False):
+def run_threads(ctx: TenantContext, since=None, dry_run=False, only_day=False):
     """Process completed days from the cursor (or `since`) up to yesterday.
+    only_day=True processes just `since` and leaves the cursor alone (late-arrival re-run).
 
     Registry/cursor/thread files are saved after each completed day, so an LLM
     failure mid-run keeps everything through the previous day and the failed
@@ -406,12 +416,15 @@ def run_threads(ctx: TenantContext, since=None, dry_run=False):
             start = datetime.strptime(last, "%Y-%m-%d").replace(tzinfo=ctx.tz) + timedelta(days=1)
         else:
             start = today - timedelta(days=1)   # first run: yesterday only
+    end = start + timedelta(days=1) if only_day and since else today
     if ctx.backfill_floor:
         floor = datetime.strptime(ctx.backfill_floor, "%Y-%m-%d").replace(tzinfo=ctx.tz)
         if start < floor:
             start = floor
 
-    if start >= today:
+    if end > today:
+        end = today
+    if start >= end:
         print("[%s] no completed days to process (start=%s)" % (stamp, start.strftime("%Y-%m-%d")))
         return
 
@@ -423,7 +436,7 @@ def run_threads(ctx: TenantContext, since=None, dry_run=False):
     total = 0
     days_done = 0
 
-    for day in day_range(start, today):
+    for day in day_range(start, end):
         day_str = day.strftime("%Y-%m-%d")
         sessions = [(sid, s) for sid, s in collect_day(ctx, day) if sid not in processed]
         if sessions:
@@ -465,7 +478,8 @@ def run_threads(ctx: TenantContext, since=None, dry_run=False):
         # Save per completed day — the cursor never passes a failed day.
         if not dry_run:
             save_json(ctx.registry_file, registry)
-            save_json(ctx.threads_cursor_file, {"last_date": day_str})
+            if not only_day:
+                save_json(ctx.threads_cursor_file, {"last_date": day_str})
         days_done += 1
 
     print("[%s] processing complete: %s ~ yesterday (%d days), %d sessions"

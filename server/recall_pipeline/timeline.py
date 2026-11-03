@@ -22,7 +22,7 @@ import glob
 from datetime import datetime, timedelta
 
 from .context import TenantContext
-from . import llm
+from . import llm, machines
 
 PROMPT_TRUNC = 140            # max display length for a prompt
 MAX_PROMPTS_PER_SESSION = 8   # number of prompts to show per session
@@ -258,9 +258,12 @@ def collect_sessions(ctx: TenantContext, window_start, window_end):
             continue
         sid = os.path.splitext(os.path.basename(path))[0]
         proj = project_label(cwd, dirname)
+        relpath = "%s/%s" % (dirname, os.path.basename(path))
         sessions[sid] = {
             "title": ai_title,
             "project": proj,
+            "machine": machines.machine_label(ctx, relpath),
+            "machine_id": machines.machine_id_of(ctx, relpath),
             "subject": subject_label(tool_paths, proj),
             "branch": git_branch,
             "first_active": first_active,
@@ -374,7 +377,10 @@ def render_section(ctx: TenantContext, window_start, sessions, summaries=None):
     for sid, s in ordered:
         headline = summaries.get(sid) or s["title"] or "(no title)"
         branch = (" · `%s`" % s["branch"]) if s["branch"] and s["branch"] != "HEAD" else ""
-        lines.append("- **%s**%s — %s" % (s["project"], branch, headline))
+        who = s["project"]
+        if s.get("machine"):
+            who += " · " + s["machine"]
+        lines.append("- **%s**%s — %s" % (who, branch, headline))
         shown = s["prompts"][:MAX_PROMPTS_PER_SESSION]
         for lt, text in shown:
             one = " ".join(text.split())
