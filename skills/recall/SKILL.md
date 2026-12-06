@@ -1,7 +1,7 @@
 ---
 name: recall
 description: |
-  Search past Claude Code work and conversations to recall "when did I do what."
+  Search past Claude Code (and Codex) work and conversations to recall "when did I do what."
   Use for recall-style questions — "when did I do X", "remember when we did X",
   "what was that error", "how did I handle X last time", "the thing I worked on
   earlier". Search the curated daily timeline first; drill down into the raw
@@ -18,6 +18,8 @@ Two layers are searched:
 
 - **Timeline** (`$CONFIG/work-timeline/*.md`) — curated daily summaries + per-bucket prompts. Clean and small. **Default search target.**
 - **Raw conversations** (`$CONFIG/projects/**/*.jsonl`) — the exact messages/code/errors exchanged that day. Only when you need the detail.
+
+Codex sessions are included in both layers when Codex is installed on the machine. They are marked `Codex` in the results, and their raw text is a converted copy under `$CONFIG/recall-codex/projects/**/*.jsonl` (prompts, replies, tool calls; tool output shortened to 4,000 characters).
 
 (`$CONFIG` = `$CLAUDE_CONFIG_DIR` if set, else `~/.claude`.)
 

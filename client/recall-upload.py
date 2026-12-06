@@ -3,7 +3,11 @@
 """Incremental transcript uploader (stdlib only, like the local scripts).
 
 Scans ~/.claude/projects/**/*.jsonl and uploads the appended bytes since the
-last run to the recall server. Per-file state guards against the (rare) cases
+last run to the recall server. Codex sessions ride along: codex-mirror.py first
+converts them into the same shape under ~/.claude/recall-codex/projects, and
+those files are uploaded under their codex-* project names, tagged with the
+machine id "<id>-codex" (label "<label> · Codex") so the timeline names the tool.
+CCRECALL_CODEX=0 turns this off. Per-file state guards against the (rare) cases
 where a transcript is not a pure append:
 
   - (inode, size) tracking: a shrunk file resets the offset and re-uploads
@@ -51,6 +55,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 HOME = os.path.expanduser("~")
 CONFIG_DIR = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
 PROJECTS_DIR = os.path.join(CONFIG_DIR, "projects")
+CODEX_PROJECTS_DIR = os.path.join(CONFIG_DIR, "recall-codex", "projects")
+CODEX_DIR_PREFIX = "codex-"
+CODEX_MIRROR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "codex-mirror.py")
+CODEX_ENABLED = os.environ.get("CCRECALL_CODEX", "1") != "0"
 STATE_FILE = os.path.join(CONFIG_DIR, "scripts", ".recall-upload-state.json")
 
 SERVER_URL = os.environ.get("RECALL_SERVER_URL", "").rstrip("/")
@@ -130,10 +138,46 @@ def machine_overrides():
     return out
 
 
-def register_label(state, mid, label):
+def is_codex(relpath):
+    return relpath.startswith(CODEX_DIR_PREFIX)
+
+
+def machine_for(relpath):
+    """The id a file is tagged with: Codex mirrors get their own, so the server
+    shows which tool a conversation came from."""
+    if MACHINE_ID and is_codex(relpath):
+        return MACHINE_ID + "-codex"
+    return MACHINE_ID
+
+
+def refresh_codex_mirror():
+    """Convert new Codex session records before scanning. Never fatal."""
+    if not CODEX_ENABLED or not os.path.exists(CODEX_MIRROR):
+        return
+    try:
+        subprocess.run([sys.executable, CODEX_MIRROR, "--quiet"], stdin=subprocess.DEVNULL,
+                       timeout=300)
+    except (OSError, subprocess.SubprocessError) as e:
+        print("  ! codex mirror not refreshed: %s" % e, file=sys.stderr)
+
+
+def transcript_files():
+    """[(path, relpath)] for Claude Code transcripts and Codex mirrors."""
+    roots = [PROJECTS_DIR] + ([CODEX_PROJECTS_DIR] if CODEX_ENABLED else [])
+    out = []
+    for i, root in enumerate(roots):
+        for path in glob.glob(os.path.join(root, "*", "*.jsonl")):
+            relpath = "%s/%s" % (os.path.basename(os.path.dirname(path)), os.path.basename(path))
+            if is_codex(relpath) != (i == 1):
+                continue   # a Claude project directory that happens to be named codex-*
+            out.append((path, relpath))
+    return out
+
+
+def register_label(state, mid, label, key="machine"):
     """PUT the label once per (id, label) change. Failure only warns."""
     pair = {"id": mid, "label": label}
-    if state.get("machine") == pair:
+    if state.get(key) == pair:
         return
     try:
         body = json.dumps({"label": label}).encode("utf-8")
@@ -143,13 +187,13 @@ def register_label(state, mid, label):
     except (urllib.error.URLError, OSError, ValueError) as e:
         print("  ! machine label not registered: %s" % e, file=sys.stderr)
         return
-    state["machine"] = pair
+    state[key] = pair
     save_state(state)
 
 
 def claim_files(files, mid):
     """Tag already-uploaded files with this machine's id. Returns (claimed, skipped)."""
-    paths = sorted(rp for rp, e in files.items() if not e.get("internal"))
+    paths = sorted(rp for rp, e in files.items() if not e.get("internal") and not is_codex(rp))
     claimed = skipped = 0
     for i in range(0, len(paths), CLAIM_CHUNK):
         body = json.dumps({"files": paths[i:i + CLAIM_CHUNK]}).encode("utf-8")
@@ -203,7 +247,7 @@ def post_delta(relpath, base_offset, data, truncate=False):
     proj, name = relpath.split("/", 1)
     headers = {"X-Base-Offset": str(base_offset), "Content-Type": "application/octet-stream"}
     if MACHINE_ID:
-        headers["X-Recall-Machine"] = MACHINE_ID
+        headers["X-Recall-Machine"] = machine_for(relpath)
     if truncate:
         headers["X-Truncate"] = "1"
     try:
@@ -307,9 +351,9 @@ def main():
     uploaded = skipped = 0
     total_bytes = 0
 
+    refresh_codex_mirror()
     todo = []
-    for path in glob.glob(os.path.join(PROJECTS_DIR, "*", "*.jsonl")):
-        relpath = "%s/%s" % (os.path.basename(os.path.dirname(path)), os.path.basename(path))
+    for path, relpath in transcript_files():
         if args.project and args.project not in relpath:
             continue
         try:
@@ -324,6 +368,9 @@ def main():
             skipped += 1
             continue
         todo.append((st.st_mtime, path, relpath, dict(entry)))   # copy: workers never touch `files`
+    if any(is_codex(t[2]) for t in todo):
+        register_label(state, machine_for(CODEX_DIR_PREFIX), machine_label()[:56] + " · Codex",
+                       key="codex_machine")
     todo.sort(key=lambda t: (-t[0], t[2]))   # newest first: a daily cap delays old files
     todo = [t[1:] for t in todo]
 

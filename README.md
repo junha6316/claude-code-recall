@@ -308,6 +308,53 @@ how to register the MCP server). Remote mode stores your transcripts and
 timeline on your server and its R2 bucket, so read *Privacy & secrets* and
 DEPLOY.md's security notes first.
 
+## Codex
+
+Sessions held in [Codex](https://developers.openai.com/codex) (CLI, desktop app,
+IDE) on the same machine are recorded next to your Claude Code sessions, and
+recall can be used from inside Codex.
+
+**Recording needs no setup.** When `~/.codex` exists, the hooks run
+`client/codex-mirror.py` before each scan or upload. It converts every Codex
+session a person started into a transcript of the same shape as Claude Code's,
+under `~/.claude/recall-codex/projects/codex-<cwd>/<session id>.jsonl`, and the
+timeline, `recall.py --raw` and the remote-mode uploader read those files like
+any other transcript.
+
+- Kept: your prompts, the replies, tool calls, and tool output cut to 4,000
+  characters. Left out: system and developer instructions, injected context
+  (`<environment_context>`, `AGENTS.md`), reasoning, token accounting, account ids.
+- Skipped: automatic reviews, spawned sub-agents, and `codex exec` runs (usually
+  started by another agent). `CCRECALL_CODEX_INCLUDE_EXEC=1` keeps the `exec` runs.
+- Timeline entries and raw hits are marked `Codex`. In remote mode the files are
+  uploaded with the machine id `<id>-codex` and the label `<machine> · Codex`,
+  which is how the server-built timeline shows the tool.
+- The mirror is outside `~/.claude/projects`, so Claude Code does not list these
+  sessions and its 30-day cleanup does not delete them. Deleting a session in
+  Codex leaves its mirror in place.
+- `CCRECALL_CODEX=0` turns all of this off. `CODEX_HOME` is honored.
+
+**Searching from Codex is one command:**
+
+```bash
+python3 "$(ls -d ~/.claude/plugins/cache/*/claude-code-recall/*/ | tail -1)scripts/codex-setup.py" install
+# or, from a clone: python3 scripts/codex-setup.py install
+```
+
+It adds three things under `~/.codex` and nothing else: a `recall` symlink to the
+plugin, the `recall` skill (`skills/recall/SKILL.md`), and `UserPromptSubmit` /
+`Stop` / `SessionStart` entries in `hooks.json` (your other hooks are kept; the
+file is backed up first). Codex runs a new hook only after you have reviewed
+it, so start Codex afterwards and approve the three recall hooks; until then the
+skill works and the hooks stay off (`codex exec` skips unreviewed hooks without
+a message). From then on a recall-style question in Codex gets the same reading
+list as in Claude Code, and days spent only in Codex still reach the timeline.
+After a plugin update the Claude Code `SessionStart` hook repoints the symlink.
+`codex-setup.py uninstall` removes exactly what `install` added.
+
+Local mode still summarizes with `claude -p`; Codex is a source of sessions and
+a place to search from, not a summarizer.
+
 ## ⚠️ Privacy & secrets
 
 The timeline contains **raw prompt text**, which can include tokens, passwords, and

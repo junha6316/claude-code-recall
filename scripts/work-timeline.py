@@ -29,6 +29,9 @@ HOME = os.path.expanduser("~")
 # Honor CLAUDE_CONFIG_DIR (custom Claude Code config dirs); default ~/.claude.
 CONFIG_DIR = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
 PROJECTS_DIR = os.path.join(CONFIG_DIR, "projects")
+# Codex sessions, converted to the same record shape by codex-mirror.py.
+CODEX_PROJECTS_DIR = os.path.join(CONFIG_DIR, "recall-codex", "projects")
+CODEX_ENABLED = os.environ.get("CCRECALL_CODEX", "1") != "0"
 # Actual storage lives under a non-TCC-protected path (the config dir). The Obsidian vault holds a symlink to this folder.
 OUTPUT_DIR = os.path.join(CONFIG_DIR, "work-timeline")
 STATE_FILE = os.path.join(CONFIG_DIR, "scripts", ".work-timeline-state.json")
@@ -189,7 +192,10 @@ def collect_sessions(window_start, window_end):
     mtime_floor = (window_start - timedelta(minutes=10)).timestamp()
     sessions = {}  # sid -> dict
 
-    for path in glob.glob(os.path.join(PROJECTS_DIR, "*", "*.jsonl")):
+    paths = [(p, None) for p in glob.glob(os.path.join(PROJECTS_DIR, "*", "*.jsonl"))]
+    if CODEX_ENABLED:
+        paths += [(p, "Codex") for p in glob.glob(os.path.join(CODEX_PROJECTS_DIR, "*", "*.jsonl"))]
+    for path, tool in paths:
         try:
             if os.path.getmtime(path) < mtime_floor:
                 continue
@@ -290,6 +296,7 @@ def collect_sessions(window_start, window_end):
             "project": proj,
             "subject": subject_label(tool_paths, proj),
             "branch": git_branch,
+            "tool": tool,
             "first_active": first_active,
             "prompts": sorted(prompts, key=lambda x: x[0]),
             "assistant_texts": sorted(assistant_texts, key=lambda x: x[0]),
@@ -429,7 +436,8 @@ def render_section(window_start, sessions, summaries=None):
     for sid, s in ordered:
         headline = summaries.get(sid) or s["title"] or "(no title)"
         branch = (" · `%s`" % s["branch"]) if s["branch"] and s["branch"] != "HEAD" else ""
-        lines.append("- **%s**%s — %s" % (s["project"], branch, headline))
+        tool = (" · %s" % s["tool"]) if s.get("tool") else ""
+        lines.append("- **%s**%s%s — %s" % (s["project"], branch, tool, headline))
         shown = s["prompts"][:MAX_PROMPTS_PER_SESSION]
         for lt, text in shown:
             one = " ".join(text.split())
@@ -659,6 +667,20 @@ def cmd_hook():
     )
 
 
+def refresh_codex_mirror():
+    """Convert new Codex session records before a scan. Never fatal."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (os.path.join(here, "codex-mirror.py"),
+                 os.path.join(os.path.dirname(here), "client", "codex-mirror.py")):
+        if CODEX_ENABLED and os.path.exists(cand):
+            try:
+                subprocess.run([sys.executable, cand, "--quiet"], stdin=subprocess.DEVNULL,
+                               timeout=300)
+            except (OSError, subprocess.SubprocessError) as e:
+                print("  [codex mirror not refreshed] %s" % e)
+            return
+
+
 def cmd_hook_run():
     """Detached worker spawned by --hook. A non-blocking file lock guards against
     concurrent runs (multiple sessions can fire Stop at once); the loser just exits
@@ -676,6 +698,7 @@ def cmd_hook_run():
     try:
         now = datetime.now(local_tz())
         save_state_updates(last_tick_epoch=now.timestamp())
+        refresh_codex_mirror()
         start_bucket, end_bucket = compute_default_range(now)
         process_range(start_bucket, end_bucket, no_llm=False, dry_run=False, advance_state=True)
     finally:

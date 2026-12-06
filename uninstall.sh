@@ -50,6 +50,8 @@ elif command -v crontab >/dev/null; then
   echo "cron jobs removed."
 fi
 
+rm -f "$SCRIPTS_DIR"/codex-mirror.py "$SCRIPTS_DIR"/.codex-mirror-state.json \
+      "$SCRIPTS_DIR"/.codex-mirror.lock
 rm -f "$SCRIPTS_DIR"/work-timeline.py "$SCRIPTS_DIR"/work-timeline-rollup.py \
       "$SCRIPTS_DIR"/work-timeline-threads.py "$SCRIPTS_DIR"/work-timeline-consolidate.py \
       "$SCRIPTS_DIR"/.work-timeline-state.json "$SCRIPTS_DIR"/.work-timeline.lock \

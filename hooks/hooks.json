@@ -47,6 +47,15 @@
             "async": true
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/codex-setup.py\" refresh 2>/dev/null || true",
+            "async": true
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [

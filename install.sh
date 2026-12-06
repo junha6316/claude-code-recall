@@ -115,6 +115,7 @@ cp "$REPO_DIR"/scripts/work-timeline.py \
    "$REPO_DIR"/scripts/work-timeline-rollup.py \
    "$REPO_DIR"/scripts/work-timeline-threads.py \
    "$REPO_DIR"/scripts/work-timeline-consolidate.py "$SCRIPTS_DIR"/
+cp "$REPO_DIR"/client/codex-mirror.py "$SCRIPTS_DIR"/
 cp "$REPO_DIR"/scripts/recall-gate.py "$HOOKS_DIR"/
 cp "$REPO_DIR"/scripts/check-update.sh "$SCRIPTS_DIR"/
 cp "$REPO_DIR"/skills/recall/recall.py "$REPO_DIR"/skills/recall/SKILL.md "$SKILL_DIR"/

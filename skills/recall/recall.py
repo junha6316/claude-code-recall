@@ -32,6 +32,24 @@ CONFIG_DIR = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude"
 TIMELINE_DIR = os.path.join(CONFIG_DIR, "work-timeline")
 THREADS_DIR = os.path.join(TIMELINE_DIR, "threads")
 PROJECTS_DIR = os.path.join(CONFIG_DIR, "projects")
+# Codex sessions, converted to the same record shape by client/codex-mirror.py.
+CODEX_PROJECTS_DIR = os.path.join(CONFIG_DIR, "recall-codex", "projects")
+
+
+def transcript_glob(pattern="*.jsonl"):
+    """Claude Code transcripts plus Codex mirrors matching <project>/<pattern>."""
+    return (glob.glob(os.path.join(PROJECTS_DIR, "*", pattern))
+            + glob.glob(os.path.join(CODEX_PROJECTS_DIR, "*", pattern)))
+
+
+def is_codex(path):
+    return os.path.abspath(path).startswith(os.path.abspath(CODEX_PROJECTS_DIR) + os.sep)
+
+
+def local_transcript(relpath):
+    """True when <project>/<file> exists under either transcript root."""
+    return any(os.path.exists(os.path.join(root, relpath))
+               for root in (PROJECTS_DIR, CODEX_PROJECTS_DIR))
 REMOTE_FILE = os.path.join(CONFIG_DIR, "recall-remote.json")
 REMOTE_TIMEOUT = 25
 UNKNOWN_MACHINE = "unknown machine"
@@ -429,7 +447,7 @@ def search_raw(terms, since, until, project, limit):
     mtime_floor = (s_dt - timedelta(days=1)).timestamp() if s_dt else None
 
     hits = []  # (local_dt, role, project, path, snippet)
-    for path in glob.glob(os.path.join(PROJECTS_DIR, "*", "*.jsonl")):
+    for path in transcript_glob():
         try:
             if mtime_floor and os.path.getmtime(path) < mtime_floor:
                 continue
@@ -489,7 +507,8 @@ def print_raw_hits(hits, terms, project):
     print("=== Raw conversation search results (%d hits, query: %s) ===\n" % (len(hits), " ".join(terms)))
     for lt, role, proj, path, snippet in hits:
         sid = os.path.splitext(os.path.basename(path))[0]
-        print("● %s · %s · [%s] %s" % (lt.strftime("%Y-%m-%d %H:%M"), proj, role, sid[:8]))
+        tool = " · Codex" if is_codex(path) else ""
+        print("● %s · %s%s · [%s] %s" % (lt.strftime("%Y-%m-%d %H:%M"), proj, tool, role, sid[:8]))
         print("    %s" % snippet)
         print("    ↳ %s" % path)
         print()
@@ -532,7 +551,7 @@ def print_remote_raw(cfg, query, since, until, project, limit, timeout):
               "take a few minutes); retry later to include other machines." % e)
         return
     hits = [h for h in hits
-            if not os.path.exists(os.path.join(PROJECTS_DIR, h.get("relpath") or ""))]
+            if not local_transcript(h.get("relpath") or "")]
     if not hits:
         return
     print("=== Other machines (recall server) ===\n")
@@ -567,7 +586,7 @@ def print_session(sid, around, start, count, timeout, use_remote=True):
     if not SID_RE.fullmatch(sid):
         print("--session takes a session id (or its first 8+ characters) from a hit.")
         return
-    local = sorted(glob.glob(os.path.join(PROJECTS_DIR, "*", sid.lower() + "*.jsonl")))
+    local = sorted(transcript_glob(sid.lower() + "*.jsonl"))
     if local:
         print("This session is on this machine; Read it directly:")
         for path in local:
