@@ -12,12 +12,18 @@ Phase 1 concurrency model: one asyncio event loop, one build at a time
 for *today* come from the timeline tier; the daily tiers run on the first
 build of each tenant-local day and are stamped done in daily_state.json only
 when all three finish without an LLM error (a failed day retries next build).
+
+A stage that raises anything other than an LLM error is reported as
+"crashed: ..." instead of ending the build: the late step and each daily stage
+are isolated from the stages after them, and a crashed daily stage waits for
+the next day. The post-build push runs after a failed build too.
 """
 from __future__ import annotations
 
 import os
 import json
 import asyncio
+import traceback
 from datetime import datetime
 
 from recall_pipeline import llm, timeline, rollup, threads, consolidate, late
@@ -63,6 +69,12 @@ DAILY_STATE = "daily_state.json"   # {"last_daily": "YYYY-MM-DD"} in tenant tz
 LATE_RESERVE_PCT = 30   # share of the daily LLM cap late re-summaries leave to regular builds
 
 
+def _crashed(stage: str, e: Exception) -> str:
+    print("[build] %s crashed:" % stage)
+    traceback.print_exc()
+    return "crashed: %s: %s" % (type(e).__name__, e)
+
+
 def last_daily(ctx: TenantContext) -> str | None:
     try:
         with open(os.path.join(ctx.data_root, DAILY_STATE), "r", encoding="utf-8") as f:
@@ -89,20 +101,25 @@ def run_build(ctx: TenantContext, daily_cap: int) -> dict:
         # Stage order mirrors the local cron: timeline first, day-granular after.
         # Each stage's failure is isolated so a later stage still runs on the
         # data the earlier stages already committed... except timeline, whose
-        # output everything else reads — its failure skips the rest.
+        # output everything else reads — its failure skips the rest (a rollup
+        # of a half-built day would stay: summaries are written once).
         with late.build_window(ctx):
             try:
                 timeline.run_incremental(ctx)
-            except llm.LLMError as e:
-                status["timeline"] = "failed: %s" % e
+            except Exception as e:
+                status["timeline"] = ("failed: %s" % e if isinstance(e, llm.LLMError)
+                                      else _crashed("timeline", e))
                 status["rollup"] = status["threads"] = status["consolidate"] = "skipped"
                 return status
             # Late-arrival re-summaries come after the normal step (which keeps
             # priority) and leave a share of the daily cap to later regular
             # builds; an LLM error there only leaves buckets dirty for later.
             llm.before_call = lambda: budget.check_and_count(daily_cap * LATE_RESERVE_PCT // 100)
+            late_status = None
             try:
                 late_status = late.run_late(ctx)
+            except Exception as e:
+                late_status = _crashed("late", e)
             finally:
                 llm.before_call = budget.check_and_count
             if late_status:
@@ -114,6 +131,9 @@ def run_build(ctx: TenantContext, daily_cap: int) -> dict:
         if last_daily(ctx) == today:
             status["rollup"] = status["threads"] = status["consolidate"] = "skipped: done today"
             return status
+        # An LLM failure is retried by the next build. A crash is not: it
+        # would repeat on every build of the day and spend LLM calls in the
+        # stages around it, so the day is stamped and it retries tomorrow.
         failed = False
         for name, fn in (("rollup", lambda: rollup.rollup_day(ctx)),
                          ("threads", lambda: threads.run_threads(ctx)),
@@ -123,6 +143,8 @@ def run_build(ctx: TenantContext, daily_cap: int) -> dict:
             except llm.LLMError as e:
                 status[name] = "failed: %s" % e
                 failed = True
+            except Exception as e:
+                status[name] = _crashed(name, e)
         if not failed:
             _mark_daily(ctx, today)
         return status
@@ -186,9 +208,13 @@ class BuildScheduler:
         self._active += 1
         try:
             async with self._build_lock:
-                status = await asyncio.to_thread(run_build, ctx, self.cfg.llm_daily_call_cap)
-                if self.after_build is not None:
-                    await self.after_build(tenant_id, ctx)
+                try:
+                    status = await asyncio.to_thread(run_build, ctx, self.cfg.llm_daily_call_cap)
+                finally:
+                    # What the build did write must reach the durable store
+                    # even when it raised: the container disk is not kept.
+                    if self.after_build is not None:
+                        await self.after_build(tenant_id, ctx)
         finally:
             self._active -= 1
         status["at"] = datetime.now(ctx.tz).isoformat(timespec="seconds")

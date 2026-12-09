@@ -1,0 +1,130 @@
+name: server
+
+# Tests for the recall server on every change to it, and the only supported
+# way to deploy it: a push to main that passes them. Run it by hand
+# (workflow_dispatch) to redeploy main without a new commit.
+#
+# Deploying needs, in the repository's `production` environment:
+#   secrets  CLOUDFLARE_API_TOKEN   Workers Scripts + Containers edit
+#            RECALL_TOKEN           a tenant token, for the checks after deploy
+#   vars     CLOUDFLARE_ACCOUNT_ID
+#            RECALL_SERVER_URL      e.g. https://recall-server.<you>.workers.dev
+
+on:
+  push:
+    branches: [main]
+    paths: ["server/**", "cloudflare/**", ".github/workflows/server.yml"]
+  pull_request:
+    paths: ["server/**", "cloudflare/**", ".github/workflows/server.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Server tests
+        working-directory: server
+        run: |
+          pip install -e ".[r2,dev]"
+          python -m unittest discover -s tests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Worker tests
+        working-directory: cloudflare
+        run: |
+          npm ci
+          npm test
+
+  deploy:
+    needs: test
+    # Forks self-host with their own account; only this repository deploys here.
+    if: github.repository == 'junha6316/claude-code-recall' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: server-deploy
+      cancel-in-progress: false
+    env:
+      RECALL_SERVER_URL: ${{ vars.RECALL_SERVER_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install the Worker's dependencies
+        working-directory: cloudflare
+        run: npm ci
+      - name: Deploy the Worker and the container image
+        working-directory: cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@4 deploy
+      # A deploy alone leaves the running container on the old image.
+      - name: Restart the container on the new image
+        env:
+          RECALL_TOKEN: ${{ secrets.RECALL_TOKEN }}
+        run: |
+          curl --fail-with-body -sS -X POST -A "recall-upload/1.0" \
+            -H "Authorization: Bearer $RECALL_TOKEN" \
+            "$RECALL_SERVER_URL/admin/reset-container"
+      - name: Wait for the restore from R2
+        env:
+          RECALL_TOKEN: ${{ secrets.RECALL_TOKEN }}
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            # The body names the tenant; keep it out of the public log.
+            if curl --fail -sS -o /dev/null --max-time 300 -A "recall-upload/1.0" \
+                 -H "Authorization: Bearer $RECALL_TOKEN" \
+                 "$RECALL_SERVER_URL/v1/status"; then
+              exit 0
+            fi
+            echo "attempt $attempt: not up yet"
+            sleep 20
+          done
+          echo "::error::the server did not come back after the deploy"
+          exit 1
+      - name: Run one build and check no stage crashed
+        env:
+          RECALL_TOKEN: ${{ secrets.RECALL_TOKEN }}
+        run: |
+          rc=0
+          code=$(curl -sS --max-time 1500 -o build.json -w '%{http_code}' -X POST \
+                   -A "recall-upload/1.0" -H "Authorization: Bearer $RECALL_TOKEN" \
+                   "$RECALL_SERVER_URL/v1/build") || rc=$?
+          if [ "$rc" -eq 28 ]; then
+            echo "::warning::the build is still running after 25 minutes; check /v1/status later"
+            exit 0
+          fi
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::POST /v1/build failed (curl exit $rc)"
+            exit 1
+          fi
+          if [ "$code" != "200" ]; then
+            echo "::error::POST /v1/build returned HTTP $code"
+            exit 1
+          fi
+          # Stage messages can carry file paths; the log is public, so print
+          # only each stage's outcome word.
+          python3 - <<'EOF'
+          import json, sys
+          status = json.load(open("build.json"))
+          crashed = False
+          for stage, outcome in status.items():
+              if stage == "at":
+                  continue
+              word = str(outcome).split(":")[0]
+              print("%s: %s" % (stage, word))
+              crashed = crashed or word == "crashed"
+          if crashed:
+              print("::error::a build stage crashed")
+              sys.exit(1)
+          EOF
