@@ -43,7 +43,7 @@ def raw_hits(ctx: TenantContext, terms, since=None, until=None, project=None,
         internal = False
         cwd = None
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
                 for line in f:
                     line = line.strip()
                     if not line:

@@ -259,6 +259,14 @@ class RunLateTest(LateCase):
         ru.assert_called_once_with(self.ctx, "2026-10-14", force=True)
         self.assertEqual(self.dirty(), {"buckets": [epoch("2026-10-13T09:15:00")], "pending_days": []})
 
+    def test_transcript_with_invalid_utf8_bytes_is_still_summarized(self):
+        broken = rec("user", "2026-10-15T09:21:00", "cut work").replace(b"cut", b"\xb1")
+        self.ingest("a.jsonl", rec("user", "2026-10-15T09:20:00", "readable work") + broken)
+        self.run_at("2026-10-15T10:40:00")
+        text = open(os.path.join(self.ctx.output_dir, "2026-10-15.md"), encoding="utf-8").read()
+        self.assertIn("readable work", text)
+        self.assertEqual(self.dirty(), {"buckets": [], "pending_days": []})
+
     def test_bucket_without_sessions_is_dropped(self):
         late._save_dirty(self.ctx, {"buckets": [int(epoch("2026-10-15T08:00:00"))],
                                     "pending_days": []})

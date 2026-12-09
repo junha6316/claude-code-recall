@@ -182,7 +182,7 @@ def collect_sessions(ctx: TenantContext, window_start, window_end):
         real_assistant = False  # had a real (non-synthetic) assistant reply in the window
 
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
                 for line in f:
                     line = line.strip()
                     if not line:
