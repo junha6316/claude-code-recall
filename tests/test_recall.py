@@ -76,6 +76,91 @@ class TermMatchTest(unittest.TestCase):
         self.assertNotIn("Tooling", names)
 
 
+class FramingWordTest(unittest.TestCase):
+    def test_recall_cue_words_are_not_search_terms(self):
+        # The timeline quotes prompts verbatim, so a cue word left in the query
+        # matches every earlier recall question instead of the topic.
+        self.assertEqual(recall.terms_of("BE-3851 이거 기억남?"), ["be-3851"])
+        self.assertEqual(recall.terms_of("fargate 기억나지 않아?"), ["fargate", "않아"])
+        self.assertEqual(recall.terms_of("저번주 예전보다 그때는 지난번에도 배포"), ["배포"])
+        self.assertEqual(recall.terms_of("기억해줘 기억안나 기억해둬 캐시"), ["캐시"])
+
+    def test_topic_words_sharing_a_stem_are_kept(self):
+        self.assertEqual(recall.terms_of("기억력 기억장치"), ["기억력", "기억장치"])
+        self.assertEqual(recall.terms_of("기억하기 기능 그때그때 처리"),
+                         ["기억하기", "기능", "그때그때", "처리"])
+
+
+class MissingIdTest(unittest.TestCase):
+    """A ticket key that no entry mentions must not be answered with hits on
+    the query's other words."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.threads = os.path.join(self.dir, "threads")
+        os.makedirs(self.threads)
+        for attr, val in (("TIMELINE_DIR", self.dir), ("THREADS_DIR", self.threads),
+                          ("REGISTRY_FILE", os.path.join(self.threads, "_registry.json"))):
+            p = mock.patch.object(recall, attr, val)
+            p.start()
+            self.addCleanup(p.stop)
+        with open(os.path.join(self.threads, "ecs.md"), "w", encoding="utf-8") as f:
+            f.write("# ECS scaling\n\n- `10:00` ecs autoscaling 조정\n")
+        with open(os.path.join(self.dir, "2026-12-09.md"), "w", encoding="utf-8") as f:
+            f.write("# 2026-12-09\n\n## 10:00–10:15\n- BE-3585 autoscaling 수정\n")
+
+    def run_main(self, *argv):
+        buf = io.StringIO()
+        with mock.patch.object(sys, "argv", ["recall.py"] + list(argv)), \
+                contextlib.redirect_stdout(buf):
+            recall.main()
+        return buf.getvalue()
+
+    def test_unmentioned_id_lists_no_hits_and_points_to_raw(self):
+        out = self.run_main("be-3851 autoscaling")
+        self.assertTrue(out.startswith(recall.NO_MATCH_MARKER), out)
+        self.assertIn("be-3851", out)
+        self.assertIn("--raw be-3851", out)
+        self.assertNotIn("●", out)
+        self.assertNotIn("ECS scaling", out)
+
+    def test_mentioned_id_searches_as_before(self):
+        out = self.run_main("be-3585 autoscaling")
+        self.assertNotIn(recall.NO_MATCH_MARKER, out)
+        self.assertIn("ECS scaling", out)
+        self.assertIn("BE-3585 autoscaling 수정", out)
+
+    def test_one_id_of_two_missing_is_named_and_hits_stay(self):
+        out = self.run_main("be-3585 be-3851")
+        self.assertTrue(out.startswith(recall.NO_MATCH_MARKER), out)
+        self.assertIn("be-3851", out.split("\n")[0])
+        self.assertNotIn("be-3585", out.split("\n")[0])
+        self.assertIn("BE-3585 autoscaling 수정", out)
+
+    def test_id_mentioned_only_in_a_thread_counts(self):
+        with open(os.path.join(self.threads, "be.md"), "w", encoding="utf-8") as f:
+            f.write("# Key rotation\n\n- `10:00` BE-3851 키 교체\n")
+        out = self.run_main("be-3851")
+        self.assertNotIn(recall.NO_MATCH_MARKER, out)
+        self.assertIn("Key rotation", out)
+
+    def test_version_like_term_is_not_an_id(self):
+        # The log says "MySQL 8.4", so "mysql-8" matching nothing proves nothing.
+        for t in ("mysql-8", "gpt-4", "top-20", "utf-8", "2026-12"):
+            self.assertIsNone(recall.ID_TERM.fullmatch(t), t)
+        for t in ("be-960", "be-3851", "#12"):
+            self.assertIsNotNone(recall.ID_TERM.fullmatch(t), t)
+        out = self.run_main("mysql-8 autoscaling")
+        self.assertNotIn(recall.NO_MATCH_MARKER, out)
+        self.assertIn("ECS scaling", out)
+
+    def test_query_without_an_id_is_unchanged(self):
+        out = self.run_main("nosuchword autoscaling")
+        self.assertNotIn(recall.NO_MATCH_MARKER, out)
+        self.assertIn("ECS scaling", out)
+
+
 class TimelineHitTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()

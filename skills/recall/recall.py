@@ -15,6 +15,7 @@ Usage:
 """
 import os
 import re
+import shlex
 import sys
 import socket
 import urllib.error
@@ -103,6 +104,17 @@ JOSA = re.compile(
 )
 
 
+# A Korean token built on a recall cue ("기억남", "기억나지", "저번주", "예전보다")
+# frames the question and names no topic. The timeline quotes prompts verbatim,
+# so left in the query it matches every earlier recall question. STOP alone
+# misses these: each ending would need its own entry.
+FRAMING = re.compile(r"기억(?:안|못)?(?:해|나|남|함|하(?!기)|할|했|$)|저번|예전|지난번|그때(?!그때)")
+
+
+def is_framing(tok):
+    return bool(FRAMING.match(tok))
+
+
 def terms_of(query):
     """Turn a query into search-term tokens (keyword extraction, max MAX_TERMS).
     Falls back to a plain whitespace split if extraction leaves nothing."""
@@ -122,6 +134,8 @@ def terms_of(query):
         if re.fullmatch(r"[a-z0-9_+#.-]{2,}", low):
             if low not in STOP:
                 add(low)
+            continue
+        if is_framing(tok):
             continue
         # Korean tokens: strip trailing particles, keep 2+ char stems.
         stem = JOSA.sub("", tok)
@@ -143,6 +157,28 @@ WEIGHT_FLOOR = 0.01
 # corpus those hits even get a high weight. Such terms match whole words only,
 # with an optional plural "s"; Korean stems and longer terms stay substrings.
 SHORT_LATIN = re.compile(r"[a-z0-9]{1,3}")
+
+
+# A ticket key or "#123" names one thing. When no entry mentions it, hits on
+# the query's other words are about something else, so none are shown. Three
+# digits or more: "mysql-8", "gpt-4" or "top-20" is a version or a count that
+# the log may spell differently ("MySQL 8.4", "top 20").
+ID_TERM = re.compile(r"[a-z][a-z0-9]*-\d{3,}|#\d+")
+NO_MATCH_MARKER = "[NO MATCH]"
+
+
+def mentioned_ids(terms, docs_lower):
+    """The ID-like terms that at least one document mentions."""
+    return set(t for t in terms if ID_TERM.fullmatch(t)
+               and any(count_term(d, t) for d in docs_lower))
+
+
+def no_match_note(missing):
+    return ("%s No thread or timeline entry mentions %s. Hits on the other "
+            "words alone would not be about it. It may be too recent for the "
+            "timeline; search the raw transcripts: python3 %s --raw %s"
+            % (NO_MATCH_MARKER, ", ".join(missing),
+               shlex.quote(os.path.abspath(__file__)), shlex.quote(" ".join(missing))))
 
 
 def count_term(text_lower, t):
@@ -237,7 +273,7 @@ def block_spans(content):
     return list(zip(starts, ends))
 
 
-def search_timeline(terms, limit):
+def search_timeline(terms, limit, mentioned=None):
     # Collect blocks first: term weights need the whole corpus before scoring.
     blocks = []  # (date, heading, body, body_lower, loc)
     for path in sorted(glob.glob(os.path.join(TIMELINE_DIR, "[0-9]" * 4 + "-*.md"))):
@@ -253,6 +289,8 @@ def search_timeline(terms, limit):
             blocks.append((date, heading, body, body.lower(), (path, span)))
 
     weights = term_weights(terms, [b[3] for b in blocks])
+    if mentioned is not None:
+        mentioned |= mentioned_ids(terms, [b[3] for b in blocks])
     hits = []  # (weighted, distinct, total, date, heading, lines, (path, span))
     for date, heading, body, body_lower, loc in blocks:
         w, d, t = score_weighted(body_lower, terms, weights)
@@ -303,7 +341,7 @@ def h1_of(content):
     return next((ln[2:].strip() for ln in content.splitlines() if ln.startswith("# ")), "")
 
 
-def search_threads(terms, limit, registry):
+def search_threads(terms, limit, registry, mentioned=None):
     """Search threads/<slug>.md, grouping aliases under their canonical and returning the canonical's current state.
     Searching by an old name (alias) resolves to the merged canonical truth."""
     # Read every thread first: term weights need the whole corpus before scoring.
@@ -316,6 +354,8 @@ def search_threads(terms, limit, registry):
             continue
         docs.append((path, content, content.lower()))
     weights = term_weights(terms, [d[2] for d in docs])
+    if mentioned is not None:
+        mentioned |= mentioned_ids(terms, [d[2] for d in docs])
 
     clusters = {}  # canonical -> aggregation dict
     for path, content, content_lower in docs:
@@ -686,8 +726,18 @@ def main():
                              args.limit, args.remote_timeout)
     else:
         registry = load_registry()
-        print_thread_hits(search_threads(terms, args.limit, registry), terms)
-        print_timeline_hits(search_timeline(terms, args.limit), terms)
+        mentioned = set()
+        threads = search_threads(terms, args.limit, registry, mentioned)
+        timeline = search_timeline(terms, args.limit, mentioned)
+        ids = [t for t in terms if ID_TERM.fullmatch(t)]
+        missing = [t for t in ids if t not in mentioned]
+        if missing:
+            print(no_match_note(missing))
+            if len(missing) == len(ids):
+                return
+            print()
+        print_thread_hits(threads, terms)
+        print_timeline_hits(timeline, terms)
 
 
 if __name__ == "__main__":

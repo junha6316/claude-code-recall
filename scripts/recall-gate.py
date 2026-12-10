@@ -51,6 +51,7 @@ LOG = os.path.join(
     "recall-gate.log")
 
 AMBIGUOUS_MARKER = _recall.AMBIGUOUS_MARKER
+NO_MATCH_MARKER = _recall.NO_MATCH_MARKER
 
 # Size cap for the whole additionalContext. Claude Code (checked in 2.1.284)
 # moves hook output longer than 10,000 chars to a file and the model sees only
@@ -175,6 +176,8 @@ def extract_keywords(prompt):
         if re.fullmatch(r"[a-z0-9_.+-]{2,}", low):
             if low not in STOP:
                 kws.append(low)
+            continue
+        if _recall.is_framing(tok):
             continue
         # Korean token: adopt after stripping particles.
         stripped = JOSA.sub("", tok)
@@ -323,6 +326,12 @@ def shape(recall_out, prompt, kws, stats=None):
     how to list them all. stats, when given, receives what happened (for the
     log)."""
     stats = {} if stats is None else stats
+    # recall found no entry for the ticket key asked about and listed nothing:
+    # its note already says so and gives the raw-transcript search to run.
+    if recall_out.startswith(NO_MATCH_MARKER) and "● " not in recall_out:
+        stats["listed"], stats["total"], stats["no_match"] = 0, 0, True
+        return ("[recall enforcement hook] Do not answer from memory; run the "
+                "search below first. " + recall_out)
     rerun = "python3 %s %s" % (shlex.quote(RECALL), shlex.quote(" ".join(kws)))
     # recall marks a result whose leading threads are indistinguishable. There,
     # rank 1 is wrong about half the time, so asking beats guessing — and the

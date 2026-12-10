@@ -204,6 +204,10 @@ class TriggerTest(unittest.TestCase):
         # A time before now still is.
         self.assertEqual(self.recall_query("며칠 전에 fargate 비용 확인"), "며칠 fargate 비용 확인")
 
+    def test_recall_cue_word_dropped_from_keywords(self):
+        self.assertEqual(self.recall_query("BE-3851 이거 기억남?"), "be-3851")
+        self.assertEqual(self.recall_query("저번주에 fargate 설정 기억나지?"), "fargate 설정")
+
     def test_paste_dropped_from_keywords(self):
         q = self.recall_query('<pasted_content id="64db">\nAWS access key leaked in plain text\n'
                               '</pasted_content id="64db">\n\n faster pymysql 기억나?')
@@ -332,6 +336,23 @@ class ShapeTest(unittest.TestCase):
     def test_empty_result_says_no_result(self):
         ctx = gate.shape("", PROMPT, KWS)
         self.assertTrue(ctx.endswith("--- recall reading list ---\n(no result)"))
+
+    def test_missing_id_note_replaces_the_reading_list(self):
+        note = recall.no_match_note(["be-3851"])
+        stats = {}
+        ctx = gate.shape(note, "BE-3851 이거 기억남?", ["be-3851"], stats)
+        self.assertIn(note, ctx)
+        self.assertNotIn("reading list", ctx)
+        self.assertNotIn("AskUserQuestion", ctx)
+        self.assertEqual((stats["listed"], stats["total"]), (0, 0))
+        self.assertEqual(stats["no_match"], True)
+
+    def test_missing_id_note_above_hits_keeps_the_reading_list(self):
+        out = recall.no_match_note(["be-3851"]) + "\n\n" + recall_output(1, 1)
+        ctx = gate.shape(out, PROMPT, KWS)
+        self.assertIn("--- recall reading list ---", ctx)
+        self.assertIn(recall.NO_MATCH_MARKER, ctx)
+        self.assertIn("● thread-00", ctx)
 
     def test_rank_order_lists_4_threads_and_4_timeline_hits(self):
         out = recall_output(15, 15, lines_per=8, line_len=180)
