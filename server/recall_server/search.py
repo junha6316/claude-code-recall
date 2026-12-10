@@ -60,6 +60,13 @@ JOSA = re.compile(
 )
 
 
+FRAMING = re.compile(r"기억(?:안|못)?(?:해|나|남|함|하(?!기)|할|했|$)|저번|예전|지난번|그때(?!그때)")
+
+
+def is_framing(tok):
+    return bool(FRAMING.match(tok))
+
+
 def terms_of(query):
     """Turn a query into search-term tokens (keyword extraction, max MAX_TERMS).
     Falls back to a plain whitespace split if extraction leaves nothing."""
@@ -78,6 +85,8 @@ def terms_of(query):
         if re.fullmatch(r"[a-z0-9_+#.-]{2,}", low):
             if low not in STOP:
                 add(low)
+            continue
+        if is_framing(tok):
             continue
         stem = JOSA.sub("", tok)
         if len(stem) < 2 or stem in STOP or tok in STOP:
